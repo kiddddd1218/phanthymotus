@@ -343,6 +343,56 @@ class OfficialSegmentTests(unittest.TestCase):
             )
             plugin.dispatch("pose", {"action": "stop"})
 
+    def test_linear_router_mode_avoids_skeleton_zero_veto(self):
+        from plugins.official_segment import fuse_calibrated_router
+
+        body = np.full(126, 1e-4, dtype=np.float32)
+        body[0] = 0.40
+        body[1] = 0.35
+        body[2] = 0.24
+        body[24] = 1e-4  # ID 25: mopping floor near-zero skeleton prob
+        body /= body.sum()
+        rgb = np.full(126, 1e-4, dtype=np.float32)
+        rgb[24] = 0.92
+        rgb /= rgb.sum()
+        theta = [1.35, 1.15, -3.178, -3.178, 0.9, -1.735, -3.178, 0.0, 0.0, 0.0]
+        cfg_lin = {"mode": "linear", "low_fps_hi": 16.0, "low_fps_lo": 4.0, "theta": theta}
+        cfg_poe = {"mode": "poe_gate", "low_fps_hi": 16.0, "low_fps_lo": 4.0, "theta": theta}
+        fused_lin = fuse_calibrated_router(body, rgb, cfg_lin, observation_fps=12.0)
+        fused_poe = fuse_calibrated_router(body, rgb, cfg_poe, observation_fps=12.0)
+        self.assertEqual(int(fused_lin.argmax()), 24)
+        self.assertNotEqual(int(fused_poe.argmax()), 24)
+        self.assertAlmostEqual(float(fused_lin.sum()), 1.0, places=5)
+
+    def test_main_startup_retries_transient_eaddrinuse_and_rclpy_init(self):
+        import errno
+        import main
+
+        calls = {"n": 0}
+        sentinel = object()
+
+        def fake_server(_addr, _handler):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise OSError(errno.EADDRINUSE, "Address already in use")
+            return sentinel
+
+        with patch.object(main, "ThreadingHTTPServer", side_effect=fake_server):
+            res = main._bind_mcp_server(15720, object(), retries=5, delay_s=0.0)
+        self.assertIs(res, sentinel)
+        self.assertEqual(calls["n"], 3)
+
+        init_calls = {"n": 0}
+
+        def fake_init():
+            init_calls["n"] += 1
+            if init_calls["n"] < 2:
+                raise RuntimeError("transient fastrtps shm race")
+
+        with patch.object(main.rclpy, "init", side_effect=fake_init):
+            main._init_rclpy_with_retry(retries=3, delay_s=0.0)
+        self.assertEqual(init_calls["n"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

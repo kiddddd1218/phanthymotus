@@ -34,6 +34,7 @@ from utils import logsafe
 logsafe.install()
 
 import asyncio
+import errno
 import json
 import logging
 import os
@@ -46,6 +47,7 @@ from socketserver import ThreadingMixIn
 
 class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
+    allow_reuse_address = True
 from pathlib import Path
 
 import yaml
@@ -726,6 +728,41 @@ def _start_registration(mcp_port: int, name: str, category: str):
     threading.Thread(target=_run, daemon=True, name="register").start()
 
 
+def _init_rclpy_with_retry(retries: int = 5, delay_s: float = 0.5):
+    """Survive transient FastRTPS /dev/shm init races across 10 --ipc=host workers."""
+    last_err = None
+    for attempt in range(1, max(1, int(retries)) + 1):
+        try:
+            rclpy.init()
+            return
+        except Exception as err:
+            last_err = err
+            if attempt >= retries:
+                raise
+            log.warning(
+                "rclpy.init() attempt %d/%d failed (%s); retrying in %.1fs",
+                attempt, retries, err, delay_s,
+            )
+            time.sleep(delay_s)
+    raise last_err
+
+
+def _bind_mcp_server(mcp_port: int, handler_cls, retries: int = 30, delay_s: float = 0.5):
+    """Retry transient EADDRINUSE when back-to-back --network=host jobs release port 15720."""
+    for attempt in range(1, max(1, int(retries)) + 1):
+        try:
+            return ThreadingHTTPServer(("", mcp_port), handler_cls)
+        except OSError as err:
+            if err.errno != errno.EADDRINUSE or attempt >= retries:
+                raise
+            if attempt == 1 or attempt % 5 == 0:
+                log.warning(
+                    "MCP port %d busy (EADDRINUSE) on startup attempt %d/%d; retrying in %.1fs",
+                    mcp_port, attempt, retries, delay_s,
+                )
+            time.sleep(delay_s)
+
+
 def main():
     global _bundle
 
@@ -753,7 +790,7 @@ def main():
     if cfg.get("runtime_profile") == "pose_only":
         os.environ.setdefault("POSE_STARTUP_TRACE", "1")
     log_process_memory(log, "before_bundle")
-    rclpy.init()
+    _init_rclpy_with_retry()
     executor = _shared_executor(cfg)
     _bundle  = PerceptionBundle(cfg, executor)
     log_process_memory(log, "after_bundle")
@@ -798,7 +835,7 @@ def main():
         threading.Thread(target=_start_ws_thread, args=(ws_port,), daemon=True, name="ws_asr").start()
         _start_registration(mcp_port, "Perception Stack", "perception")
 
-    server = ThreadingHTTPServer(("", mcp_port), make_handler())
+    server = _bind_mcp_server(mcp_port, make_handler())
     log.info(f"MCP server → http://0.0.0.0:{mcp_port}")
 
     def _shutdown(signum, frame):

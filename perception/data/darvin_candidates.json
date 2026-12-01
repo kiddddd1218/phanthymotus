@@ -17,29 +17,29 @@
   },
   "official126_streaming": {
     "backend": "official126",
-    "revision": "darvin314-v7-gpu-opensource-20261127",
-    "base_url": "https://github.com/kiddddd1218/phanthymotus/releases/download/darvin314-v7-gpu-opensource-20261127",
-    "cache_directory": "official126_streaming-v7-20261127",
+    "revision": "darvin314-v8-gpu-opensource-20261201",
+    "base_url": "https://github.com/kiddddd1218/phanthymotus/releases/download/darvin314-v8-gpu-opensource-20261201",
+    "cache_directory": "official126_streaming-v8-20261201",
     "files": {
       "action126.onnx": {
         "size": 3504272,
-        "sha256": "7d7927b79eb0f75aa834c45903dc13fa7f2aebe47470db6fc088f18a22337c4f"
+        "sha256": "f4eb0d8d07ad55850e9e3de1eb7db3a8e62fb5d08c1955109436d2a520e6a9ff"
       },
       "rgb126.onnx": {
         "size": 1714932,
-        "sha256": "6fd40eda94770d7b16674abdd35acb00ee52b17297e67fefa3cd469560785ab1"
+        "sha256": "615284b7c5d9cedfd11567197506599e932103de874231b2e9c2aa7455264f3e"
       },
       "artifact.json": {
-        "size": 18287,
-        "sha256": "4ccdacecd6738f419f28b93ca5691aee7b780b7541023833874088a58a34bfb6"
+        "size": 18285,
+        "sha256": "672ba49bf02c39b62d92bd7e327ed90ab3ca8f2f6445f3b4ac208c1d924a6300"
       },
       "calibration.json": {
         "size": 363,
-        "sha256": "7c026c9f538698f53d07d2ad195ca5b10933a54a350bdac62bd21727e9c80375"
+        "sha256": "61c72a3c7fde4d480d45764becfc92f1da11b8bde584aebe96ac67a18fba9c30"
       },
       "router_calibration.json": {
-        "size": 766,
-        "sha256": "ca0c80f07de07a0d50f8abb1e4308495d1b942e98a93ed679050cf4cd65d2f82"
+        "size": 2219,
+        "sha256": "6ec99acdf206a981213e9cad6ed7a1028ba52746472e47d2439b1f797439a64b"
       }
     }
   }
