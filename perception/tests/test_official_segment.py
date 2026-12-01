@@ -393,6 +393,95 @@ class OfficialSegmentTests(unittest.TestCase):
             main._init_rclpy_with_retry(retries=3, delay_s=0.0)
         self.assertEqual(init_calls["n"], 2)
 
+    def test_v8_1_live_gpu_stream_emits_before_eof_with_zero_drain_and_skips_redundant_stop_flush(self):
+        body_engine = _FakeBodyEngine(target_idx=1)  # "eat meal"
+        rgb_engine = _FakeRgbEngine(target_idx=1)
+        rgb_engine.n_person = 3
+        rgb_engine.n_hand = 3
+        rgb_engine.n_ctx = 2
+        rgb_engine.infer_logits = lambda v: (
+            setattr(rgb_engine, "calls", rgb_engine.calls + 1) or rgb_engine.logits.copy()
+        )
+        plugin, _ = _plugin(
+            {
+                "action_backend": "official126",
+                "official_action_manifest": str(self.root / "artifact.json"),
+                "activity_mode": "segment",
+                "activity_segment_pause_s": 0.40,
+                "activity_first_live_s": 0.25,
+                "activity_max_unflushed_s": 0.35,
+                "activity_skip_stop_flush_if_emitted": True,
+                "fps": 30,
+                "max_persons": 1,
+                "label_hold": 1,
+            }
+        )
+        with patch("plugins.official_action._OnnxEngine", return_value=body_engine):
+            plugin.dispatch("pose", {"action": "start", "input_topic": "/cam/live_gpu"})
+            node = plugin._nodes["/cam/live_gpu"]
+            node._segment_backend._rgb_engine = rgb_engine
+
+            # Stream frames continuously (no quiet gap >= 0.40s!) simulating 0.0s Darvin drain.
+            for _ in range(18):
+                node._image_cb(_FakeCompressedImage(frame_bytes()))
+                time.sleep(0.05)
+
+            # Must already have emitted live multimodal activity BEFORE stop()!
+            assert _wait_until(
+                lambda: any(
+                    "activity" in json.loads(m)["persons"][0]
+                    for m in node._pub.messages
+                    if json.loads(m)["persons"]
+                ),
+                timeout=1.5,
+            )
+            calls_before_stop = body_engine.calls
+            self.assertGreaterEqual(calls_before_stop, 1)
+            self.assertGreaterEqual(rgb_engine.calls, 1)
+            live_acts = [
+                json.loads(m)["persons"][0]["activity"]
+                for m in node._pub.messages
+                if json.loads(m)["persons"] and "activity" in json.loads(m)["persons"][0]
+            ]
+            self.assertIn("eat meal", live_acts)
+            self.assertGreaterEqual(node._last_prediction.get("observations", 0), 4)
+
+            # Stopping after live emission must NOT pay for a redundant stop_flush.
+            plugin.dispatch("pose", {"action": "stop"})
+            self.assertEqual(body_engine.calls, calls_before_stop)
+
+    def test_v8_1_async_segment_flush_does_not_stall_pose_ingestion(self):
+        class _SlowBodyEngine(_FakeBodyEngine):
+            def infer(self, blob):
+                time.sleep(0.25)
+                return super().infer(blob)
+
+        body_engine = _SlowBodyEngine(target_idx=0)
+        plugin, _ = _plugin(
+            {
+                "action_backend": "official126",
+                "official_action_manifest": str(self.root / "artifact.json"),
+                "activity_mode": "segment",
+                "activity_segment_pause_s": 0.40,
+                "activity_first_live_s": 0.15,
+                "activity_max_unflushed_s": 1.0,
+                "activity_skip_stop_flush_if_emitted": True,
+                "fps": 30,
+                "max_persons": 1,
+                "label_hold": 1,
+            }
+        )
+        with patch("plugins.official_action._OnnxEngine", return_value=body_engine):
+            plugin.dispatch("pose", {"action": "start", "input_topic": "/cam/async_pose"})
+            node = plugin._nodes["/cam/async_pose"]
+            for _ in range(10):
+                node._image_cb(_FakeCompressedImage(frame_bytes()))
+                time.sleep(0.04)
+            # Even while SlowBodyEngine takes 0.25s, pose frames keep flowing unblocked
+            assert _wait_until(lambda: node._detect_count >= 8, timeout=1.0)
+            assert _wait_until(lambda: body_engine.calls >= 1, timeout=1.5)
+            plugin.dispatch("pose", {"action": "stop"})
+
 
 if __name__ == "__main__":
     unittest.main()

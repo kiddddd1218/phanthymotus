@@ -85,15 +85,26 @@ class _LiteSkeletonFrame:
 class SegmentObservationBuffer:
     """Bounded in-memory buffer of processed pose + compact Dual-ROI patches for one stream."""
 
-    def __init__(self, quiet_s: float = 0.20, max_s: float = 30.0, max_patches: int = 16, max_ctx_patches: int = 4):
+    def __init__(
+        self,
+        quiet_s: float = 0.20,
+        max_s: float = 30.0,
+        max_patches: int = 16,
+        max_ctx_patches: int = 4,
+        first_live_s: float = 0.0,
+        skip_stop_flush_if_emitted: bool = False,
+    ):
         self.quiet_s = max(0.05, float(quiet_s))
         self.max_s = max(2.0, float(max_s))
         self.max_patches = max(4, int(max_patches))
         self.max_ctx_patches = max(0, int(max_ctx_patches))
+        self.first_live_s = max(0.0, float(first_live_s))
+        self.skip_stop_flush_if_emitted = bool(skip_stop_flush_if_emitted)
         self._lock = threading.Lock()
         self._records = deque()
         self._last_ingress_mono = 0.0
         self._first_ingress_mono = 0.0
+        self._last_flush_mono = 0.0
         self._emitted_for_segment = 0
         self._last_emitted_obs_count = 0
         self._last_emitted_was_quiet = False
@@ -179,13 +190,17 @@ class SegmentObservationBuffer:
             if n == 0:
                 return None
             if force_on_stop:
-                if self._emitted_for_segment > 0 and n <= self._last_emitted_obs_count and self._last_emitted_was_quiet:
+                if self._emitted_for_segment > 0 and (
+                    self.skip_stop_flush_if_emitted
+                    or (n <= self._last_emitted_obs_count and self._last_emitted_was_quiet)
+                ):
                     return None
                 snap = list(self._records)
                 self._records.clear()
                 self._emitted_for_segment += 1
                 self._last_emitted_obs_count = 0
                 self._last_emitted_was_quiet = True
+                self._last_flush_mono = float(now_mono)
                 return snap, "stop_flush"
 
             quiet_elapsed = float(now_mono) - self._last_ingress_mono
@@ -199,25 +214,42 @@ class SegmentObservationBuffer:
                     self._emitted_for_segment += 1
                     self._last_emitted_obs_count = n
                     self._last_emitted_was_quiet = True
+                    self._last_flush_mono = float(now_mono)
                     return snap, "quiet_confirm"
                 if quiet_elapsed >= max(4.0, self.quiet_s * 6.0):
                     self._records.clear()
                     self._last_ingress_mono = 0.0
                     self._first_ingress_mono = 0.0
+                    self._last_flush_mono = 0.0
                     self._emitted_for_segment = 0
                     self._last_emitted_obs_count = 0
                     self._last_emitted_was_quiet = False
                 return None
 
-            # Only emit mid-stream on very slow CPU pose (>=380ms/frame) or when a long
-            # continuous stream exceeds `max_unflushed_s`. On fast GPU TensorRT pose, keep
-            # `_inference_worker` uninterrupted so every clip captures dense full-clip poses
-            # and flushes once cleanly on `quiet_confirm` or `stop_flush`.
+            # Progressive live whole-clip emission (full [0..now] trajectory, never clears
+            # `_records`). Essential when an evaluator stops listening immediately at clip
+            # EOF before `quiet_confirm` or `stop_flush` can complete.
+            if (
+                self.first_live_s > 0.0
+                and self._emitted_for_segment == 0
+                and n >= 2
+                and self._first_ingress_mono > 0.0
+                and (float(now_mono) - self._first_ingress_mono) >= self.first_live_s
+            ):
+                snap = list(self._records)
+                self._emitted_for_segment += 1
+                self._last_emitted_obs_count = n
+                self._last_emitted_was_quiet = False
+                self._last_flush_mono = float(now_mono)
+                return snap, "live_segment"
+
+            # Slow CPU pose safety-net emission for 1-2 frame clips under heavy CPU starvation.
             if self._emitted_for_segment == 0 and n >= 1 and self._ewma_pose_ms >= 420.0:
                 snap = list(self._records)
                 self._emitted_for_segment += 1
                 self._last_emitted_obs_count = n
                 self._last_emitted_was_quiet = False
+                self._last_flush_mono = float(now_mono)
                 return snap, "live_segment_ske"
 
             if self._emitted_for_segment == 0 and n >= 2 and self._ewma_pose_ms >= 380.0:
@@ -225,20 +257,23 @@ class SegmentObservationBuffer:
                 self._emitted_for_segment += 1
                 self._last_emitted_obs_count = n
                 self._last_emitted_was_quiet = False
+                self._last_flush_mono = float(now_mono)
                 return snap, "live_segment_ske"
 
+            ref_mono = self._last_flush_mono if self._last_flush_mono > 0.0 else self._first_ingress_mono
+            min_new = 2 if (self.first_live_s > 0.0 and self._emitted_for_segment > 0) else 1
             if (
                 max_unflushed_s > 0.0
-                and n > self._last_emitted_obs_count
+                and (n - self._last_emitted_obs_count) >= min_new
                 and n >= 2
-                and self._first_ingress_mono > 0.0
-                and (float(now_mono) - self._first_ingress_mono) >= max_unflushed_s
+                and ref_mono > 0.0
+                and (float(now_mono) - ref_mono) >= max_unflushed_s
             ):
                 snap = list(self._records)
                 self._emitted_for_segment += 1
                 self._last_emitted_obs_count = n
                 self._last_emitted_was_quiet = False
-                self._first_ingress_mono = float(now_mono)
+                self._last_flush_mono = float(now_mono)
                 return snap, "continuous_fallback"
             return None
 
@@ -247,6 +282,7 @@ class SegmentObservationBuffer:
             self._records.clear()
             self._last_ingress_mono = 0.0
             self._first_ingress_mono = 0.0
+            self._last_flush_mono = 0.0
             self._emitted_for_segment = 0
             self._last_emitted_obs_count = 0
             self._last_emitted_was_quiet = False

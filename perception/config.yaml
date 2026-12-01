@@ -285,8 +285,10 @@ plugins:
     hands: false
     activity_interval_s: 0.35
     activity_mode: segment
-    activity_segment_pause_s: 0.40
-    activity_max_unflushed_s: 12.0
+    activity_segment_pause_s: 0.25
+    activity_first_live_s: 0.60
+    activity_max_unflushed_s: 1.50
+    activity_skip_stop_flush_if_emitted: true
     enabled: true
     namespace: ""       # auto-detect from hostname if empty
     # `s` rather than `n`. Keypoint precision is not cosmetic here, it is the

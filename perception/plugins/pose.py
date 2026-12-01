@@ -380,7 +380,9 @@ class _PoseNode(Node):
                  activity_interval_s: float = 0.35,
                  activity_mode: str = "rolling",
                  activity_segment_pause_s: float = 0.20,
+                 activity_first_live_s: float = 0.0,
                  activity_max_unflushed_s: float = 5.5,
+                 activity_skip_stop_flush_if_emitted: bool = False,
                  segment_backend=None,
                  gesture_tracker: Optional[GestureEventTracker] = None,
                  publish_gesture_events: bool = True,
@@ -415,9 +417,22 @@ class _PoseNode(Node):
         self._activity_interval_s = float(activity_interval_s)
         self._activity_mode = str(activity_mode or "rolling")
         self._activity_segment_pause_s = max(0.05, float(activity_segment_pause_s or 0.20))
+        self._activity_first_live_s = max(0.0, float(activity_first_live_s or 0.0))
         self._activity_max_unflushed_s = max(0.0, float(activity_max_unflushed_s or 0.0))
+        self._activity_skip_stop_flush_if_emitted = bool(activity_skip_stop_flush_if_emitted)
         self._segment_backend = segment_backend
         self._segment_count = 0
+        self._pub_lock = threading.Lock()
+        self._seg_lock = threading.Lock()
+        self._seg_event = threading.Event()
+        self._seg_pending = None
+        self._seg_busy = False
+        self._seg_thread: Optional[threading.Thread] = None
+        self._last_primary_track_id: int = 1
+        self._last_posture: Optional[str] = None
+        self._last_posture_conf: float = 0.0
+        self._last_rgb_patch_mono: float = 0.0
+        self._rgb_patch_count: int = 0
         if self._segment_backend is not None:
             from plugins.official_segment import SegmentObservationBuffer
             self._segment_buffer = SegmentObservationBuffer(
@@ -425,6 +440,8 @@ class _PoseNode(Node):
                 max_s=max(30.0, float(classifier.history_s)),
                 max_patches=16 if getattr(self._segment_backend, "has_rgb", False) else 0,
                 max_ctx_patches=4 if getattr(self._segment_backend, "has_rgb", False) else 0,
+                first_live_s=self._activity_first_live_s,
+                skip_stop_flush_if_emitted=self._activity_skip_stop_flush_if_emitted,
             )
         else:
             self._segment_buffer = None
@@ -501,6 +518,7 @@ class _PoseNode(Node):
         the cancellation flag has to be settable while that start holds the lock.
         """
         self._stop_event.set()
+        self._seg_event.set()
         if self._clip_spin is not None:
             self._clip_spin.request_stop()
 
@@ -510,6 +528,11 @@ class _PoseNode(Node):
         if self._worker is not None:
             self._worker.join(timeout)
             if self._worker.is_alive():
+                return False
+        if self._seg_thread is not None and self._seg_thread.is_alive():
+            remaining = None if deadline is None else max(0, deadline - time.monotonic())
+            self._seg_thread.join(remaining)
+            if self._seg_thread.is_alive():
                 return False
         if self._clip_spin is not None:
             remaining = None if deadline is None else max(0, deadline - time.monotonic())
@@ -538,6 +561,15 @@ class _PoseNode(Node):
                 self._sub = self.create_subscription(
                     CompressedImage, self._input_topic, self._image_cb, _LOW_LAT_QOS
                 )
+                if self._segment_backend is not None:
+                    self._seg_event.clear()
+                    with self._seg_lock:
+                        self._seg_pending = None
+                        self._seg_busy = False
+                    self._seg_thread = threading.Thread(
+                        target=self._segment_worker, daemon=True,
+                        name=f"pose_seg_{self._input_topic}")
+                    self._seg_thread.start()
                 self._worker = threading.Thread(
                     target=self._inference_worker, daemon=True,
                     name=f"pose_worker_{self._input_topic}")
@@ -565,6 +597,10 @@ class _PoseNode(Node):
         with self._lifecycle_lock:
             self.wait_stopped(None)
             self._worker = None
+            self._seg_thread = None
+            with self._seg_lock:
+                self._seg_pending = None
+                self._seg_busy = False
             self._running = False
             while True:
                 try:
@@ -576,6 +612,11 @@ class _PoseNode(Node):
             if seg_buf is not None:
                 seg_buf.reset()
             self._last_segment_activity = None
+            self._last_primary_track_id = 1
+            self._last_posture = None
+            self._last_posture_conf = 0.0
+            self._last_rgb_patch_mono = 0.0
+            self._rgb_patch_count = 0
             # Drop gesture state with the tracks it belongs to. Keeping it
             # would mean a restart inherits a held gesture and an armed
             # cooldown from before the stop, so the first real gesture after
@@ -654,6 +695,9 @@ class _PoseNode(Node):
             finally:
                 del packet
         if self._segment_backend is not None:
+            self._seg_event.set()
+            if self._seg_thread is not None and self._seg_thread.is_alive():
+                self._seg_thread.join()
             try:
                 self._maybe_flush_segment(force_on_stop=True)
             except Exception as error:
@@ -676,14 +720,20 @@ class _PoseNode(Node):
         if self._segment_buffer is not None:
             rgb_patch = None
             crop_hw = int(getattr(self._segment_backend, "crop_hw", 0) or 0)
-            if crop_hw > 0:
+            mono_now = float(ingress_mono if ingress_mono is not None else time.monotonic())
+            if crop_hw > 0 and (
+                self._rgb_patch_count == 0 or (mono_now - self._last_rgb_patch_mono) >= 0.20
+            ):
                 from plugins.official_segment import make_dual_roi_patch
+                with_ctx = (self._rgb_patch_count % 3 == 0)
                 rgb_patch = make_dual_roi_patch(
-                    frame, boxes, scores, keypoints, crop_hw=crop_hw, with_ctx=True
+                    frame, boxes, scores, keypoints, crop_hw=crop_hw, with_ctx=with_ctx
                 )
+                self._last_rgb_patch_mono = mono_now
+                self._rgb_patch_count += 1
             self._segment_buffer.record_observation(
                 capture_time,
-                float(ingress_mono if ingress_mono is not None else time.monotonic()),
+                mono_now,
                 boxes,
                 scores,
                 keypoints,
@@ -697,15 +747,59 @@ class _PoseNode(Node):
     def _maybe_flush_segment(self, *, force_on_stop: bool = False, allow_quiet: bool = True) -> None:
         if self._segment_backend is None or self._segment_buffer is None:
             return
+        if force_on_stop:
+            popped = self._segment_buffer.pop_for_flush(
+                time.monotonic(),
+                max_unflushed_s=self._activity_max_unflushed_s,
+                force_on_stop=True,
+                allow_quiet=allow_quiet,
+            )
+            if popped is not None:
+                self._run_segment_verdict(popped[0], popped[1])
+            return
+        use_async = self._seg_thread is not None and self._seg_thread.is_alive()
+        if use_async:
+            with self._seg_lock:
+                if self._seg_busy or self._seg_pending is not None:
+                    return
         popped = self._segment_buffer.pop_for_flush(
             time.monotonic(),
             max_unflushed_s=self._activity_max_unflushed_s,
-            force_on_stop=force_on_stop,
+            force_on_stop=False,
             allow_quiet=allow_quiet,
         )
         if popped is None:
             return
-        records, trigger = popped
+        if use_async:
+            with self._seg_lock:
+                self._seg_pending = popped
+            self._seg_event.set()
+            return
+        self._run_segment_verdict(popped[0], popped[1])
+
+    def _segment_worker(self) -> None:
+        """Background action+RGB worker so CPU ORT never stalls GPU pose ingestion."""
+        while True:
+            self._seg_event.wait(timeout=0.1)
+            with self._seg_lock:
+                self._seg_event.clear()
+                job = self._seg_pending
+                self._seg_pending = None
+                if job is None:
+                    if self._stop_event.is_set():
+                        break
+                    continue
+                self._seg_busy = True
+            try:
+                self._run_segment_verdict(job[0], job[1])
+            except Exception as error:
+                log.warning(f"[pose] async segment verdict failed: {error}")
+            finally:
+                with self._seg_lock:
+                    self._seg_busy = False
+                del job
+
+    def _run_segment_verdict(self, records: list, trigger: str) -> None:
         started = time.perf_counter()
         result = self._segment_backend.recognize_segment(records, trigger=trigger)
         infer_ms = round((time.perf_counter() - started) * 1000.0, 2)
@@ -713,23 +807,34 @@ class _PoseNode(Node):
             return
         self._last_segment_activity = result.get("activity")
         wh = result["image_wh"]
-        dummy_shape = type("_FrameShape", (), {"shape": (int(wh[1]), int(wh[0]), 3)})()
-        persons = self._describe(
-            result["boxes"],
-            result["scores"],
-            result["keypoints"],
-            dummy_shape,
-            float(records[-1][0]),
-        )
+        width, height = int(wh[0]), int(wh[1])
+        half_w, half_h = max(width / 2.0, 1.0), max(height / 2.0, 1.0)
         evidence = {**result["evidence"], "inference_ms": infer_ms}
         self._last_prediction = evidence
         self._segment_count += 1
-        if persons:
-            persons[0]["verdict"] = {
-                **persons[0]["verdict"],
-                "activity": result["activity"],
-                "evidence": evidence,
-            }
+
+        boxes = result["boxes"]
+        scores = result["scores"]
+        kpts = result["keypoints"]
+        persons = []
+        if len(boxes) > 0:
+            box = boxes[0]
+            cx = (float(box[0]) + float(box[2])) / 2.0
+            cy = (float(box[1]) + float(box[3])) / 2.0
+            persons.append({
+                "id": int(self._last_primary_track_id or 1),
+                "score": round(float(scores[0]), 2),
+                "box": [float(v) for v in box],
+                "keypoints": kpts[0],
+                "position": [round((cx - half_w) / half_w, 3),
+                             round((cy - half_h) / half_h, 3)],
+                "verdict": {
+                    "posture": self._last_posture,
+                    "posture_confidence": float(self._last_posture_conf or 0.0),
+                    "activity": result["activity"],
+                    "evidence": evidence,
+                },
+            })
         self._last_actions = {
             p["id"]: (p["verdict"].get("activity") or {}).get("name")
                      or p["verdict"].get("posture") or "unknown"
@@ -760,6 +865,8 @@ class _PoseNode(Node):
             self._last_prediction = {}
             self._last_actions = {}
             self._last_segment_activity = None
+            self._last_rgb_patch_mono = 0.0
+            self._rgb_patch_count = 0
         self._processed_capture_time, self._processed_capture_clock = timestamp, clock
 
     def _describe(self, boxes, scores, keypoints, frame, now_wall: float) -> list:
@@ -869,6 +976,10 @@ class _PoseNode(Node):
             for person in persons:
                 name_hand_shapes(person, self._hand_gestures)
 
+        if persons:
+            self._last_primary_track_id = int(persons[0]["id"])
+            self._last_posture = persons[0]["verdict"].get("posture")
+            self._last_posture_conf = float(persons[0]["verdict"].get("posture_confidence", 0.0) or 0.0)
         self._last_actions = {
             p["id"]: (p["verdict"].get("activity") or {}).get("name")
                      or p["verdict"].get("posture") or "unknown"
@@ -992,7 +1103,8 @@ class _PoseNode(Node):
             payload["latency_ms"] = int((time.time() - started) * 1000)
         message = String()
         message.data = json.dumps(payload, ensure_ascii=False)
-        self._pub.publish(message)
+        with self._pub_lock:
+            self._pub.publish(message)
         if self._trace_first_action and any(row.get("activity") for row in payload["persons"]):
             self._trace_first_action = False
             log_process_memory(log, "first_action_published")
@@ -1283,8 +1395,12 @@ class PosePerceptionPlugin:
                                   or plugin_cfg.get("activity_mode", "rolling"))
         self._activity_segment_pause_s = max(0.05, float(
             plugin_cfg.get("activity_segment_pause_s", 0.20) or 0.20))
+        self._activity_first_live_s = max(0.0, float(
+            plugin_cfg.get("activity_first_live_s", 0.0) or 0.0))
         self._activity_max_unflushed_s = max(0.0, float(
             plugin_cfg.get("activity_max_unflushed_s", 5.5) or 0.0))
+        self._activity_skip_stop_flush_if_emitted = bool(
+            plugin_cfg.get("activity_skip_stop_flush_if_emitted", False))
         # Why a temporal backend may be unavailable, kept so `info` can say it
         # instead of the card looking like it chose the geometry on purpose.
         self._backend_fallback: Optional[str] = None
@@ -1359,8 +1475,12 @@ class PosePerceptionPlugin:
             "activity_mode": str(icfg.get("activity_mode", self._activity_mode)),
             "activity_segment_pause_s": max(0.05, float(icfg.get(
                 "activity_segment_pause_s", self._activity_segment_pause_s) or 0.20)),
+            "activity_first_live_s": max(0.0, float(icfg.get(
+                "activity_first_live_s", self._activity_first_live_s) or 0.0)),
             "activity_max_unflushed_s": max(0.0, float(icfg.get(
                 "activity_max_unflushed_s", self._activity_max_unflushed_s) or 0.0)),
+            "activity_skip_stop_flush_if_emitted": bool(icfg.get(
+                "activity_skip_stop_flush_if_emitted", self._activity_skip_stop_flush_if_emitted)),
             "publish_gesture_events": bool(icfg.get(
                 "publish_gesture_events", self._publish_gesture_events)),
             "gesture_whitelist": (_gesture_whitelist(icfg["gesture_whitelist"])
@@ -1918,7 +2038,9 @@ class PosePerceptionPlugin:
                 activity_interval_s=merged["activity_interval_s"],
                 activity_mode=merged["activity_mode"],
                 activity_segment_pause_s=merged["activity_segment_pause_s"],
+                activity_first_live_s=merged["activity_first_live_s"],
                 activity_max_unflushed_s=merged["activity_max_unflushed_s"],
+                activity_skip_stop_flush_if_emitted=merged["activity_skip_stop_flush_if_emitted"],
                 segment_backend=segment_backend,
                 gesture_tracker=self._gesture_tracker_for(merged),
                 publish_gesture_events=merged["publish_gesture_events"],
@@ -2550,8 +2672,12 @@ class PosePerceptionPlugin:
             self._activity_mode = str(cfg["activity_mode"])
         if "activity_segment_pause_s" in cfg:
             self._activity_segment_pause_s = max(0.05, float(cfg["activity_segment_pause_s"]))
+        if "activity_first_live_s" in cfg:
+            self._activity_first_live_s = max(0.0, float(cfg["activity_first_live_s"]))
         if "activity_max_unflushed_s" in cfg:
             self._activity_max_unflushed_s = max(0.0, float(cfg["activity_max_unflushed_s"]))
+        if "activity_skip_stop_flush_if_emitted" in cfg:
+            self._activity_skip_stop_flush_if_emitted = bool(cfg["activity_skip_stop_flush_if_emitted"])
         for key in _THRESHOLD_KEYS:
             if key in cfg:
                 self._plugin_cfg[key] = cfg[key]
