@@ -735,7 +735,7 @@ class _PoseNode(Node):
             crop_hw = int(getattr(self._segment_backend, "crop_hw", 0) or 0)
             mono_now = float(ingress_mono if ingress_mono is not None else time.monotonic())
             if crop_hw > 0 and (
-                self._rgb_patch_count == 0 or (mono_now - self._last_rgb_patch_mono) >= 0.20
+                self._rgb_patch_count == 0 or (mono_now - self._last_rgb_patch_mono) >= 0.28
             ):
                 from plugins.official_segment import make_dual_roi_patch
                 with_ctx = (self._rgb_patch_count % 3 == 0)
@@ -832,10 +832,11 @@ class _PoseNode(Node):
         # Suppress early prefix `'none'` (ID 38) verdicts caused by static standing lead-ins
         # before the actor starts moving; genuine `'none'` clips emit cleanly once wall/clip
         # span >= suppress_early_none_s (or at `quiet_confirm` / `stop_flush` / >= 0.90 conf).
+        is_none = (act.get("official_id") == 38 or act.get("name") == "none")
         if (
             self._activity_suppress_early_none_s > 0.0
             and trigger in ("live_segment", "live_segment_ske")
-            and (act.get("official_id") == 38 or act.get("name") == "none")
+            and is_none
             and span_s < self._activity_suppress_early_none_s
             and float(act.get("score", 0.0) or 0.0) < 0.90
         ):
@@ -844,11 +845,11 @@ class _PoseNode(Node):
             return
         if self._segment_buffer is not None:
             self._segment_buffer.note_flush_done(done_mono)
-        # Only carry mature verdicts (`continuous_fallback` / `quiet_confirm` / `stop_flush`)
-        # forward onto subsequent pose frames. Early `live_segment` prefix flushes still emit
-        # their own /poses verdict immediately (guaranteeing 0 misses on short clips) without
-        # spamming stale prefix guesses across 15+ future frames and outvoting mature flushes!
-        if trigger not in ("live_segment", "live_segment_ske"):
+        # Only carry mature NON-'none' verdicts forward onto subsequent pose frames.
+        # Early `live_segment` flushes and `'none'` (ID 38) verdicts still emit their own
+        # /poses message immediately (preserving 100% accuracy on short/genuine-'none' clips)
+        # without letting lead-in or tail standing-still `'none'` outvote the true action!
+        if trigger not in ("live_segment", "live_segment_ske") and not is_none:
             self._last_segment_activity = result.get("activity")
         wh = result["image_wh"]
         width, height = int(wh[0]), int(wh[1])

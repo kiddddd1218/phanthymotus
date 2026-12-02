@@ -282,9 +282,11 @@ class SegmentObservationBuffer:
                 and self._first_ingress_mono > 0.0
             ):
                 elapsed_first = float(now_mono) - self._first_ingress_mono
+                # Short cooldown (0.20s) after a suppressed early-'none' flush so 5-7s clips
+                # still complete a fresh retry before EOF without stalling.
                 gap_ok = (
                     self._last_flush_done_mono <= 0.0
-                    or (float(now_mono) - self._last_flush_done_mono) >= min(1.0, max(0.25, self.min_flush_gap_s * 0.5))
+                    or (float(now_mono) - self._last_flush_done_mono) >= min(0.25, max(0.15, self.min_flush_gap_s * 0.15))
                 )
                 if gap_ok:
                     if self.live_motion_thresh > 0.0:
@@ -327,18 +329,23 @@ class SegmentObservationBuffer:
 
             ref_mono = self._last_flush_mono if self._last_flush_mono > 0.0 else self._first_ingress_mono
             min_new = 2 if (self.first_live_s > 0.0 and self._emitted_for_segment > 0) else 1
+            # Soft 1.75x late-flush taper for Flush #3+ on long (12-31s) clips: keeps Flush #1/#2
+            # fast while eliminating redundant 5th/6th flushes that add Jetson thermal load.
+            taper = 1.75 if self._emitted_for_segment >= 2 else 1.0
+            eff_gap = self.min_flush_gap_s * taper
+            eff_max_unf = float(max_unflushed_s) * taper
             post_done_ok = (
-                self.min_flush_gap_s <= 0.0
+                eff_gap <= 0.0
                 or self._last_flush_done_mono <= 0.0
-                or (float(now_mono) - self._last_flush_done_mono) >= self.min_flush_gap_s
+                or (float(now_mono) - self._last_flush_done_mono) >= eff_gap
             )
             if (
-                max_unflushed_s > 0.0
+                eff_max_unf > 0.0
                 and post_done_ok
                 and (n - self._last_emitted_obs_count) >= min_new
                 and n >= 2
                 and ref_mono > 0.0
-                and (float(now_mono) - ref_mono) >= max_unflushed_s
+                and (float(now_mono) - ref_mono) >= eff_max_unf
             ):
                 snap = list(self._records)
                 self._emitted_for_segment += 1

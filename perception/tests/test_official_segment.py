@@ -617,6 +617,120 @@ class OfficialSegmentTests(unittest.TestCase):
             self.assertIn("wear jacket", published_acts)
             plugin.dispatch("pose", {"action": "stop"})
 
+    def test_v9_1_late_flush_taper_and_fast_suppressed_retry(self):
+        from plugins.official_segment import SegmentObservationBuffer
+
+        buf = SegmentObservationBuffer(
+            quiet_s=0.50,
+            first_live_s=1.50,
+            first_live_fallback_s=2.20,
+            min_flush_gap_s=1.60,
+            live_motion_thresh=0.08,
+            skip_stop_flush_if_emitted=True,
+        )
+        boxes = np.array([[100.0, 100.0, 300.0, 500.0]], dtype=np.float32)
+        scores = np.array([0.95], dtype=np.float32)
+        kp0 = np.zeros((1, 17, 3), dtype=np.float32)
+        kp0[0, :, :2] = 200.0
+        kp0[0, :, 2] = 0.90
+        kp1 = kp0.copy()
+        kp1[0, 9, 1] -= 60.0  # > 0.08 normalized motion
+
+        t0 = 300.0
+        buf.note_ingress(t0)
+        for dt in (0.0, 0.5, 1.0, 1.55):
+            buf.record_observation(t0 + dt, t0 + dt, boxes, scores, kp0 if dt == 0.0 else kp1, (640, 640))
+        p1 = buf.pop_for_flush(t0 + 1.55, max_unflushed_s=2.50, allow_quiet=False)
+        self.assertIsNotNone(p1)
+        self.assertEqual(p1[1], "live_segment")
+
+        # Suppressed early 'none' retries after fast <=0.25s cooldown (not 0.80s!)
+        buf.note_flush_done(t0 + 3.20, suppressed_early_none=True)
+        buf.record_observation(t0 + 3.30, t0 + 3.30, boxes, scores, kp1, (640, 640))
+        self.assertIsNone(buf.pop_for_flush(t0 + 3.30, max_unflushed_s=2.50, allow_quiet=False))
+        buf.record_observation(t0 + 3.50, t0 + 3.50, boxes, scores, kp1, (640, 640))
+        p1b = buf.pop_for_flush(t0 + 3.50, max_unflushed_s=2.50, allow_quiet=False)
+        self.assertIsNotNone(p1b)
+        self.assertEqual(p1b[1], "live_segment")
+        buf.note_flush_done(t0 + 4.50)
+
+        # Flush #2 uses normal 1.60s post-done gap and 2.50s max_unflushed_s
+        for dt in (5.0, 6.20):
+            buf.record_observation(t0 + dt, t0 + dt, boxes, scores, kp1, (640, 640))
+        p2 = buf.pop_for_flush(t0 + 6.20, max_unflushed_s=2.50, allow_quiet=False)
+        self.assertIsNotNone(p2)
+        self.assertEqual(p2[1], "continuous_fallback")
+        buf.note_flush_done(t0 + 7.20)
+
+        # Flush #3 applies 1.75x soft taper (gap=2.80s, max_unflushed=4.375s -> blocked at +2.6s, fires at +3.5s)
+        for dt in (8.0, 9.5, 9.8):
+            buf.record_observation(t0 + dt, t0 + dt, boxes, scores, kp1, (640, 640))
+        self.assertIsNone(buf.pop_for_flush(t0 + 9.8, max_unflushed_s=2.50, allow_quiet=False))
+        buf.record_observation(t0 + 10.7, t0 + 10.7, boxes, scores, kp1, (640, 640))
+        p3 = buf.pop_for_flush(t0 + 10.7, max_unflushed_s=2.50, allow_quiet=False)
+        self.assertIsNotNone(p3)
+        self.assertEqual(p3[1], "continuous_fallback")
+
+    def test_v9_1_none_is_never_carried_forward_so_real_action_wins_majority(self):
+        # Mature continuous_fallback returning 'none' (idx 37) must NOT set _last_segment_activity,
+        # so when a later mature flush detects 'wear jacket' (idx 4), 'wear jacket' dominates votes
+        # (and a trailing 'none' cannot overwrite _last_segment_activity either!).
+        class _NoneThenActionThenNoneEngine(_FakeBodyEngine):
+            def __init__(self):
+                super().__init__(target_idx=37)
+
+            def infer(self, blob):
+                self.calls += 1
+                logits = np.full((1, 126), -1.0, dtype=np.float32)
+                if self.calls in (1, 2):
+                    logits[0, 37] = 9.0  # high-conf 'none' (even on mature Flush #2)
+                elif self.calls == 3:
+                    logits[0, 4] = 9.0   # 'wear jacket'
+                else:
+                    logits[0, 37] = 9.0  # trailing standing-still 'none'
+                return logits
+
+        body_engine = _NoneThenActionThenNoneEngine()
+        plugin, _ = _plugin(
+            {
+                "action_backend": "official126",
+                "official_action_manifest": str(self.root / "artifact.json"),
+                "activity_mode": "segment",
+                "activity_segment_pause_s": 0.40,
+                "activity_first_live_s": 0.10,
+                "activity_first_live_fallback_s": 0.10,
+                "activity_max_unflushed_s": 0.15,
+                "activity_min_flush_gap_s": 0.05,
+                "activity_suppress_early_none_s": 0.0,
+                "activity_skip_stop_flush_if_emitted": True,
+                "fps": 30,
+                "max_persons": 1,
+                "label_hold": 1,
+            }
+        )
+        with patch("plugins.official_action._OnnxEngine", return_value=body_engine):
+            plugin.dispatch("pose", {"action": "start", "input_topic": "/cam/no_carry_none"})
+            node = plugin._nodes["/cam/no_carry_none"]
+            for _ in range(36):
+                node._image_cb(_FakeCompressedImage(frame_bytes()))
+                time.sleep(0.03)
+            assert _wait_until(
+                lambda: sum(
+                    1 for m in node._pub.messages
+                    if json.loads(m)["persons"] and json.loads(m)["persons"][0].get("activity") == "wear jacket"
+                ) >= 5,
+                timeout=3.0,
+            )
+            acts = [
+                json.loads(m)["persons"][0]["activity"]
+                for m in node._pub.messages
+                if json.loads(m)["persons"] and "activity" in json.loads(m)["persons"][0]
+            ]
+            self.assertGreater(acts.count("wear jacket"), acts.count("none"))
+            # Even if trailing flush returned 'none', carried-forward activity remains 'wear jacket'
+            self.assertEqual((node._last_segment_activity or {}).get("name"), "wear jacket")
+            plugin.dispatch("pose", {"action": "stop"})
+
 
 if __name__ == "__main__":
     unittest.main()
