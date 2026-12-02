@@ -293,6 +293,16 @@ plugins:
     activity_live_motion_thresh: 0.08
     activity_suppress_early_none_s: 1.85
     activity_skip_stop_flush_if_emitted: true
+    # v11 Fix #1: compile action126.onnx + rgb126.onnx once into shared /dev/shm TensorRT
+    # engines (isolated builder subprocess -> 0 builder RAM retained; shared CUDA context &
+    # _SHARED_TRT_SCRATCH with yolo26s-pose.engine; 100% automatic fallback to CPU ORT above).
+    activity_use_tensorrt: true
+    activity_gpu_first_live_s: 0.55
+    activity_gpu_first_live_fallback_s: 0.85
+    activity_gpu_max_unflushed_s: 0.95
+    activity_gpu_min_flush_gap_s: 0.65
+    activity_gpu_suppress_early_none_s: 0.90
+    activity_gpu_rgb_interval_s: 0.20
     enabled: true
     namespace: ""       # auto-detect from hostname if empty
     # `s` rather than `n`. Keypoint precision is not cosmetic here, it is the

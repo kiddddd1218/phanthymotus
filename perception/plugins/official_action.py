@@ -248,6 +248,13 @@ class OfficialOnnxSessionCache:
                 self._engine, self._key = engine, key
             return self._engine
 
+    def drop(self):
+        with self._lock:
+            self._engine = None
+            self._key = None
+        gc.collect()
+        release_idle_heap()
+
 
 class OfficialActionBackend:
     uses_official_taxonomy = True
@@ -280,6 +287,8 @@ class OfficialActionBackend:
                     or receipt.get("engine_sha256") != self.manifest["engine"]["sha256"]):
                 raise ActionBackendError("temporal calibration parameters differ from fit receipt")
         self._engine, self._load_error = engine, None
+        self._engine_injected = engine is not None
+        self._engine_lock = threading.Lock()
 
     @property
     def history_s(self):
@@ -290,20 +299,28 @@ class OfficialActionBackend:
         return self._load_error
 
     def _ensure_engine(self, session_cache=None):
-        if self._engine is None:
-            if self.manifest["engine"]["kind"] == "onnx_cpu":
-                if session_cache is None:
-                    self._engine = _OnnxEngine(self.engine_path, self.manifest["taxonomy_sha256"], self.normalization)
+        with self._engine_lock:
+            if self._engine is None:
+                if self.manifest["engine"]["kind"] == "onnx_cpu":
+                    if session_cache is None:
+                        self._engine = _OnnxEngine(self.engine_path, self.manifest["taxonomy_sha256"], self.normalization)
+                    else:
+                        self._engine = session_cache.acquire(self.engine_path, self.manifest["engine"]["sha256"],
+                                                             self.manifest["taxonomy_sha256"], self.normalization)
                 else:
-                    self._engine = session_cache.acquire(self.engine_path, self.manifest["engine"]["sha256"],
-                                                         self.manifest["taxonomy_sha256"], self.normalization)
-            else:
-                from utils.tensorrt_runtime import TensorRTEngine
-                self._engine = TensorRTEngine(str(self.engine_path))
-        shape = getattr(self._engine, "input_shape", None)
+                    from utils.tensorrt_runtime import TensorRTEngine
+                    self._engine = TensorRTEngine(str(self.engine_path))
+            engine = self._engine
+        shape = getattr(engine, "input_shape", None)
         if shape is not None and tuple(shape) != INPUT_SHAPE:
             raise ActionBackendError("engine input shape differs from the official artifact")
-        return self._engine
+        return engine
+
+    def release_cpu_engine(self):
+        """Drop a cache/file-backed CPU ORT reference once TensorRT GPU promotion succeeds."""
+        with self._engine_lock:
+            if not self._engine_injected and self.manifest["engine"]["kind"] == "onnx_cpu":
+                self._engine = None
 
     def predict_blob(self, blob, *, temperature=1.):
         blob = np.asarray(blob, dtype=np.float32)

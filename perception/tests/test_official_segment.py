@@ -731,6 +731,369 @@ class OfficialSegmentTests(unittest.TestCase):
             self.assertEqual((node._last_segment_activity or {}).get("name"), "wear jacket")
             plugin.dispatch("pose", {"action": "stop"})
 
+    def test_v11_one_handed_active_wrist_zoom_vs_two_handed_workspace(self):
+        # Paint a bright green marker ONLY at the raised right wrist (x=240, y=155)
+        # and a bright red marker at the idle left wrist near the hip (x=370, y=325).
+        bgr = np.zeros((480, 640, 3), dtype=np.uint8)
+        bgr[125:185, 210:270, 1] = 255  # green around raised right hand
+        bgr[295:355, 340:400, 2] = 255  # red around lowered left hand
+        boxes = np.array([[200.0, 80.0, 400.0, 440.0]], dtype=np.float32)
+        scores = np.array([0.95], dtype=np.float32)
+        kps = np.zeros((1, 17, 3), dtype=np.float32)
+        kps[0, 5] = [345.0, 150.0, 0.95]   # left shoulder
+        kps[0, 6] = [255.0, 150.0, 0.95]   # right shoulder
+        kps[0, 7] = [365.0, 240.0, 0.95]   # left elbow
+        kps[0, 8] = [245.0, 200.0, 0.95]   # right elbow
+        kps[0, 9] = [370.0, 315.0, 0.95]   # left wrist down at hip
+        kps[0, 10] = [240.0, 165.0, 0.95]  # right wrist raised to shoulder
+        kps[0, 11] = [335.0, 290.0, 0.95]  # left hip
+        kps[0, 12] = [265.0, 290.0, 0.95]  # right hip
+
+        _p_rgb, h_rgb, _c_rgb = make_dual_roi_patch(bgr, boxes, scores, kps, crop_hw=160, with_ctx=False)
+        # Tight active-hand zoom must capture the green raised hand and exclude the red hip hand!
+        self.assertGreater(float(h_rgb[..., 1].mean()), 20.0)
+        self.assertLess(float(h_rgb[..., 0].mean()), 1.0)
+
+        # Now raise BOTH hands to chest height (two-handed action): must keep BOTH markers in workspace!
+        kps2 = kps.copy()
+        kps2[0, 9] = [370.0, 175.0, 0.95]
+        bgr2 = np.zeros((480, 640, 3), dtype=np.uint8)
+        bgr2[125:185, 210:270, 1] = 255
+        bgr2[145:205, 340:400, 2] = 255
+        _p2, h2_rgb, _c2 = make_dual_roi_patch(bgr2, boxes, scores, kps2, crop_hw=160, with_ctx=False)
+        self.assertGreater(float(h2_rgb[..., 1].mean()), 5.0)
+        self.assertGreater(float(h2_rgb[..., 0].mean()), 5.0)
+
+    def test_v11_gpu_fast_mode_switches_cadence_and_parity_checker(self):
+        from plugins.official_segment import SegmentObservationBuffer
+        from plugins.trt_action_cache import check_logits_parity
+
+        buf = SegmentObservationBuffer(
+            quiet_s=0.50,
+            first_live_s=1.50,
+            first_live_fallback_s=2.20,
+            min_flush_gap_s=1.60,
+            live_motion_thresh=0.08,
+            gpu_cadence={
+                "first_live_s": 0.55,
+                "first_live_fallback_s": 0.85,
+                "max_unflushed_s": 0.95,
+                "min_flush_gap_s": 0.65,
+                "min_motion_frames": 1,
+                "min_first_poses": 3,
+                "min_fallback_poses": 2,
+                "taper_after_flushes": 5,
+                "taper_mult": 1.50,
+            },
+        )
+        boxes = np.array([[100.0, 100.0, 300.0, 500.0]], dtype=np.float32)
+        scores = np.array([0.95], dtype=np.float32)
+        kp0 = np.zeros((1, 17, 3), dtype=np.float32)
+        kp0[0, :, :2] = 200.0
+        kp0[0, :, 2] = 0.90
+        kp1 = kp0.copy()
+        kp1[0, 9, 1] -= 60.0
+
+        t0 = 100.0
+        buf.note_ingress(t0)
+        for dt in (0.0, 0.30, 0.60):
+            buf.record_observation(t0 + dt, t0 + dt, boxes, scores, kp0 if dt == 0.0 else kp1, (640, 640))
+        # CPU mode (default): 0.60s < 1.50s -> must NOT fire yet
+        self.assertIsNone(buf.pop_for_flush(t0 + 0.60, max_unflushed_s=2.50, allow_quiet=False))
+        # Promote to GPU fast mode: 0.60s >= 0.55s with 3 poses & motion -> fires immediately!
+        buf.set_gpu_fast_mode(True)
+        pop1 = buf.pop_for_flush(t0 + 0.60, max_unflushed_s=2.50, allow_quiet=False)
+        self.assertIsNotNone(pop1)
+        self.assertEqual(pop1[1], "live_segment")
+        buf.note_flush_done(t0 + 0.61)
+
+        # Next GPU flush fires at 0.60 + 0.95 = 1.55s (well inside a 1.8s clip!)
+        for dt in (1.0, 1.3, 1.58):
+            buf.record_observation(t0 + dt, t0 + dt, boxes, scores, kp1, (640, 640))
+        pop2 = buf.pop_for_flush(t0 + 1.58, max_unflushed_s=2.50, allow_quiet=False)
+        self.assertIsNotNone(pop2)
+        self.assertEqual(pop2[1], "continuous_fallback")
+
+        # Verify parity checker passes tight FP16 match and rejects overflow/NaN/wrong argmax
+        ref = [np.linspace(-2.0, 5.0, 126, dtype=np.float32)]
+        ok_good, _ = check_logits_parity(ref, [ref[0] + 0.02], fp16=True)
+        self.assertTrue(ok_good)
+        bad_nan = [ref[0].copy()]
+        bad_nan[0][0] = np.nan
+        ok_nan, _ = check_logits_parity(ref, bad_nan, fp16=True)
+        self.assertFalse(ok_nan)
+        bad_flip = [ref[0].copy()]
+        bad_flip[0][0] = 9.0
+        ok_flip, _ = check_logits_parity(ref, bad_flip, fp16=True)
+        self.assertFalse(ok_flip)
+        # Empty or length-mismatched probe sets must be rejected (never vacuously pass!)
+        self.assertFalse(check_logits_parity([], [], fp16=True)[0])
+        self.assertFalse(check_logits_parity(ref, [], fp16=True)[0])
+
+    def test_v11_trt_promotion_and_runtime_fallback_to_cpu_ort(self):
+        import os
+        from plugins.trt_action_cache import (
+            TrtActionEngineManager,
+            VERIFY_REV,
+            _sha256_file,
+            engine_cache_paths,
+            verified_receipt_path,
+        )
+
+        class _FakeTrtEngine:
+            def __init__(self, path, share_device_scratch=True):
+                self.path = path
+                self.share_device_scratch = share_device_scratch
+                self.calls = 0
+                self.mode = "ok"
+
+            def infer(self, arr):
+                self.calls += 1
+                if self.mode == "error":
+                    raise RuntimeError("simulated CUDA error")
+                out = np.zeros((1, 126), dtype=np.float32)
+                if self.mode == "nan":
+                    out[0, 0] = np.nan
+                else:
+                    out[0, 5] = 8.0
+                return [out]
+
+            def close(self):
+                pass
+
+        cache_root = self.root / "shm_trt"
+        cache_root.mkdir()
+        body_cpu = _FakeBodyEngine(target_idx=0)
+        act_be = OfficialActionBackend(manifest_path=self.root / "artifact.json", window_s=5.0, min_score=0.0, engine=body_cpu)
+        with patch.dict(os.environ, {"ACTION_TRT_CACHE_DIR": str(cache_root)}, clear=False):
+            act_sha = act_be.manifest["engine"]["sha256"]
+            eng_p, _fail_p, _lock_p = engine_cache_paths("action126", act_sha, "10.3.0")
+            eng_p.write_bytes(b"fake-cached-trt-plan" * 100)
+            verified_receipt_path(eng_p).write_text(json.dumps({
+                "ok": True,
+                "verify_rev": VERIFY_REV,
+                "onnx_sha256": act_sha,
+                "trt_version": "10.3.0",
+                "engine_sha256": _sha256_file(eng_p),
+            }), encoding="utf-8")
+
+            mgr = TrtActionEngineManager()
+            created = []
+
+            def _make_trt(path, share_device_scratch=True, serialized_bytes=None):
+                e = _FakeTrtEngine(path, share_device_scratch=share_device_scratch)
+                e.serialized_bytes = serialized_bytes
+                created.append(e)
+                return e
+
+            with patch("plugins.trt_action_cache.trt_runtime_available", return_value="10.3.0"), \
+                 patch("utils.tensorrt_runtime.TensorRTEngine", side_effect=_make_trt), \
+                 patch("plugins.trt_action_cache._GLOBAL_TRT_ACTION_MGR", mgr):
+                seg = OfficialSegmentMultimodalBackend(act_be, use_tensorrt=True, serialize_trt_loads=False)
+                assert _wait_until(lambda: seg.is_gpu_accelerated, timeout=3.0)
+                self.assertEqual(len(created), 1)
+                self.assertTrue(created[0].share_device_scratch)
+                self.assertEqual(created[0].serialized_bytes, b"fake-cached-trt-plan" * 100)
+
+                kp = np.zeros((1, 17, 3), dtype=np.float32)
+                kp[0, :, :2] = 200.0
+                kp[0, :, 2] = 0.9
+                rec = [[0.0, 0.0, np.array([[100, 100, 300, 400]], np.float32), np.array([0.95], np.float32), kp, (480, 640), None]]
+                res_gpu = seg.recognize_segment(rec, trigger="quiet_confirm")
+                self.assertEqual(res_gpu["evidence"]["action_runtime"], "tensorrt_gpu")
+                self.assertEqual(res_gpu["activity"]["official_id"], 6)
+
+                # Non-finite GPU output must ALSO trigger safe demotion & fallback to CPU ORT!
+                created[0].mode = "nan"
+                act_be._engine = body_cpu
+                res_fb = seg.recognize_segment(rec, trigger="quiet_confirm")
+                self.assertEqual(res_fb["evidence"]["action_runtime"], "onnx_cpu")
+                self.assertEqual(res_fb["activity"]["official_id"], 1)
+                self.assertFalse(seg.is_gpu_accelerated)
+
+    def test_v11_failed_early_flush_does_not_suppress_stop_flush_and_scratch_oom_safe(self):
+        from plugins.official_segment import SegmentObservationBuffer
+        from utils.tensorrt_runtime import _SharedDeviceScratchPool
+
+        buf = SegmentObservationBuffer(quiet_s=0.5, first_live_s=0.1, skip_stop_flush_if_emitted=True)
+        boxes = np.array([[100.0, 100.0, 300.0, 400.0]], dtype=np.float32)
+        scores = np.array([0.95], dtype=np.float32)
+        kp = np.zeros((1, 17, 3), dtype=np.float32); kp[0, :, :2] = 200.0; kp[0, :, 2] = 0.9
+        buf.note_ingress(10.0)
+        buf.record_observation(0.0, 10.0, boxes, scores, kp, (480, 640))
+        buf.record_observation(0.2, 10.2, boxes, scores, kp, (480, 640))
+        p1 = buf.pop_for_flush(10.2, max_unflushed_s=2.0, allow_quiet=False)
+        self.assertIsNotNone(p1)
+        # First flush failed without publishing -> stop_flush MUST still run!
+        buf.note_flush_done(10.3, published=False)
+        p_stop = buf.pop_for_flush(10.4, force_on_stop=True)
+        self.assertIsNotNone(p_stop)
+        self.assertEqual(p_stop[1], "stop_flush")
+
+        # Shared scratch OOM must preserve existing working pointer
+        class _OomCuda:
+            def __init__(self):
+                self.freed = []
+                self.fail = False
+            def malloc(self, size):
+                if self.fail:
+                    raise RuntimeError("cuda OOM")
+                return 0x1000
+            def free(self, ptr):
+                self.freed.append(ptr)
+
+        pool, cuda = _SharedDeviceScratchPool(), _OomCuda()
+        ptr1, cap1 = pool.ensure(0, cuda, 1024)
+        cuda.fail = True
+        with self.assertRaises(RuntimeError):
+            pool.ensure(0, cuda, 8192)
+        self.assertEqual(cuda.freed, [])
+        self.assertEqual(pool.capacity(0), cap1)
+        self.assertEqual(pool.ensure(0, cuda, 512), (ptr1, cap1))
+
+    def test_v11_raw_wrist_visible_hip_and_forearm_extension_guard(self):
+        bgr = np.zeros((480, 640, 3), dtype=np.uint8)
+        bgr[125:155, 250:280] = (0, 255, 0)   # green marker at raised left wrist
+        bgr[255:285, 360:390] = (255, 0, 0)   # blue marker at lower working right wrist
+        boxes = np.array([[220.0, 90.0, 420.0, 310.0]], dtype=np.float32)
+        scores = np.array([0.95], dtype=np.float32)
+
+        # Case 1: Hips invisible (cropped half-body) -> must NOT drop lower working hand!
+        kps_no_hip = np.zeros((1, 17, 3), dtype=np.float32)
+        kps_no_hip[0, 5] = [280.0, 140.0, 0.9]; kps_no_hip[0, 6] = [360.0, 140.0, 0.9]
+        kps_no_hip[0, 7] = [270.0, 185.0, 0.9]; kps_no_hip[0, 9] = [265.0, 140.0, 0.9]
+        kps_no_hip[0, 8] = [365.0, 210.0, 0.9]; kps_no_hip[0, 10] = [375.0, 270.0, 0.9]
+        _, h1, _ = make_dual_roi_patch(bgr, boxes, scores, kps_no_hip, crop_hw=160, with_ctx=False)
+        self.assertGreater(int((h1[..., 2] > 200).sum()), 30)  # blue lower hand preserved!
+
+        # Case 2: Hips visible at y=300, raw right wrist at y=270 (< hip_y - 0.12*torso_h = 280.8),
+        # but forearm extension (elbow y=170 -> wrist y=270 -> ext y=305) crosses hip_y!
+        kps_ext = kps_no_hip.copy()
+        kps_ext[0, 11] = [290.0, 300.0, 0.9]; kps_ext[0, 12] = [350.0, 300.0, 0.9]
+        kps_ext[0, 8] = [365.0, 170.0, 0.9]
+        _, h2, _ = make_dual_roi_patch(bgr, boxes, scores, kps_ext, crop_hw=160, with_ctx=False)
+        self.assertGreater(int((h2[..., 2] > 200).sum()), 30)  # blue lower hand still preserved!
+
+    def test_v11_refcount_quarantine_pg_kill_and_segment_gen_safety(self):
+        import sys
+        from plugins.official_segment import SegmentObservationBuffer
+        from plugins.trt_action_cache import _PublishedBundle, _run_pg_subprocess
+        from utils.tensorrt_runtime import _SharedDeviceScratchPool
+
+        # 1. Refcounted bundle defers close until active reader releases
+        closed = []
+        class _Closable:
+            def close(self):
+                closed.append(1)
+        b = _PublishedBundle(("k",), 1, _Closable(), None)
+        self.assertTrue(b.try_acquire())
+        b.retire()
+        self.assertEqual(closed, [])
+        self.assertFalse(b.try_acquire())
+        b.release()
+        self.assertEqual(closed, [1])
+
+        # 2. Scratch quarantine detaches without freeing and allocates fresh buffer next
+        class _TrackCuda:
+            def __init__(self):
+                self.next_ptr, self.freed = 0x1000, []
+            def malloc(self, size):
+                p = self.next_ptr; self.next_ptr += 0x1000; return p
+            def free(self, ptr):
+                self.freed.append(ptr)
+        pool, cuda = _SharedDeviceScratchPool(), _TrackCuda()
+        p1, _ = pool.ensure(0, cuda, 1024)
+        pool.quarantine(0)
+        self.assertEqual(cuda.freed, [])
+        self.assertEqual(pool.capacity(0), 0)
+        p2, _ = pool.ensure(0, cuda, 1024)
+        self.assertNotEqual(p1, p2)
+
+        # 3. Process-group cleanup kills grandchild even if leader exits or ignores SIGTERM
+        rc, _out, err = _run_pg_subprocess(
+            [sys.executable, "-c",
+             "import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); time.sleep(30)"],
+            timeout_s=1.0, new_session=True,
+        )
+        self.assertEqual(rc, -1)
+        self.assertIn("reaped=True", err)
+
+        # 4. Failed quiet publish must NOT suppress stop_flush, and stale generation must be ignored
+        buf = SegmentObservationBuffer(quiet_s=0.1, skip_stop_flush_if_emitted=False)
+        boxes = np.array([[100.0, 100.0, 300.0, 400.0]], dtype=np.float32)
+        scores = np.array([0.95], dtype=np.float32)
+        kp = np.zeros((1, 17, 3), dtype=np.float32); kp[0, :, :2] = 200.0; kp[0, :, 2] = 0.9
+        buf.record_observation(0.0, 1.0, boxes, scores, kp, (480, 640))
+        pop_q = buf.pop_for_flush_with_gen(1.5, allow_quiet=True)
+        self.assertEqual(pop_q[1], "quiet_confirm")
+        buf.note_flush_done(1.6, published=False, generation=pop_q[2], trigger="quiet_confirm", obs_count=1)
+        pop_s = buf.pop_for_flush_with_gen(1.7, force_on_stop=True)
+        self.assertIsNotNone(pop_s)
+        self.assertEqual(pop_s[1], "stop_flush")
+        old_gen = buf.generation
+        buf.reset()
+        buf.note_flush_done(2.0, published=True, generation=old_gen, trigger="live_segment", obs_count=1)
+        self.assertEqual(buf._published_for_segment, 0)
+
+    def test_v11_metadata_preadmit_onnx_props_and_seq_stop_gate(self):
+        import os
+        from plugins.official_segment import SegmentObservationBuffer, _read_onnx_metadata_props
+        from plugins.trt_action_cache import (
+            VERIFY_REV,
+            _sha256_file,
+            has_verified_cache_metadata,
+            read_verified_plan_bytes,
+            verified_receipt_path,
+        )
+
+        # 1. Pre-admission metadata check allocates 0 plan bytes
+        plan = self.root / "cached.engine"
+        plan.write_bytes(b"PLAN_PAYLOAD" * 64)
+        verified_receipt_path(plan).write_text(json.dumps({
+            "ok": True, "verify_rev": VERIFY_REV, "onnx_sha256": "abc", "trt_version": "10.3.0",
+            "engine_sha256": _sha256_file(plan), "engine_bytes": plan.stat().st_size, "uid": os.getuid(),
+        }), encoding="utf-8")
+        with patch.object(Path, "read_bytes", side_effect=AssertionError("must not read plan bytes")):
+            self.assertTrue(has_verified_cache_metadata(plan, "abc", "10.3.0"))
+        self.assertEqual(read_verified_plan_bytes(plan, "abc", "10.3.0"), b"PLAN_PAYLOAD" * 64)
+
+        # 2. Pure-Python ONNX metadata_props parser reads custom 4/2/2 view split accurately
+        def _entry(k, v):
+            kb, vb = k.encode(), v.encode()
+            body = bytes([0x0A, len(kb)]) + kb + bytes([0x12, len(vb)]) + vb
+            return bytes([0x72, len(body)]) + body
+        fake_onnx = self.root / "fake_422.onnx"
+        fake_onnx.write_bytes(_entry("n_person", "4") + _entry("n_hand", "2") + _entry("n_ctx", "2"))
+        props = _read_onnx_metadata_props(fake_onnx)
+        self.assertEqual((props["n_person"], props["n_hand"], props["n_ctx"]), ("4", "2", "2"))
+
+        # 3. Deque eviction must NOT hide a new frame from force_on_stop, and failed quiet retries cap at 2
+        buf = SegmentObservationBuffer(quiet_s=0.1, max_s=2.0, skip_stop_flush_if_emitted=False)
+        boxes = np.array([[100.0, 100.0, 300.0, 400.0]], dtype=np.float32)
+        scores = np.array([0.95], dtype=np.float32)
+        kp = np.zeros((1, 17, 3), dtype=np.float32); kp[0, :, :2] = 200.0; kp[0, :, 2] = 0.9
+        for t in (0.0, 1.0, 2.0):
+            buf.record_observation(t, t, boxes, scores, kp, (480, 640))
+        q1 = buf.pop_for_flush_with_gen(2.3, allow_quiet=True)
+        buf.note_flush_done(2.31, published=True, generation=q1[2], trigger="quiet_confirm", obs_seq=q1[3])
+        # New frame at t=3.0 evicts t=0.0 so len(_records) stays 3, but _obs_seq increases -> stop_flush MUST run!
+        buf.record_observation(3.0, 3.0, boxes, scores, kp, (480, 640))
+        self.assertEqual(len(buf._records), 3)
+        ps = buf.pop_for_flush_with_gen(3.05, force_on_stop=True)
+        self.assertIsNotNone(ps)
+        self.assertEqual(ps[1], "stop_flush")
+
+        # Failed quiet retries cap at 2 on unchanged observations so idle expiry can clear
+        buf2 = SegmentObservationBuffer(quiet_s=0.1, skip_stop_flush_if_emitted=False)
+        buf2.record_observation(0.0, 1.0, boxes, scores, kp, (480, 640))
+        for k in range(2):
+            qk = buf2.pop_for_flush_with_gen(1.2 + 0.1 * k, allow_quiet=True)
+            self.assertIsNotNone(qk)
+            buf2.note_flush_done(1.25 + 0.1 * k, published=False, generation=qk[2], trigger="quiet_confirm", obs_seq=qk[3])
+        self.assertIsNone(buf2.pop_for_flush_with_gen(1.6, allow_quiet=True))
+        self.assertIsNone(buf2.pop_for_flush_with_gen(6.0, allow_quiet=True))
+        self.assertEqual(len(buf2._records), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -89,7 +89,19 @@ def build_darvin_backend(name, merged, thresholds, *, session_cache=None):
         with memory_stage(log, "official126.init"):
             backend = OfficialActionBackend(manifest_path=paths["artifact.json"],
                         window_s=merged["action_window_s"], min_score=merged["official_action_min_score"])
-            backend._ensure_engine(session_cache)
+            skip_cpu = False
+            if merged.get("activity_mode") == "segment" and merged.get("activity_use_tensorrt", False):
+                try:
+                    from plugins.trt_action_cache import _GLOBAL_TRT_ACTION_MGR
+                    rgb_p = str(paths[rgb_spec["file"]]) if isinstance(rgb_spec, dict) and rgb_spec.get("file") in paths else ""
+                    rgb_s = str(rgb_spec.get("sha256", "")) if isinstance(rgb_spec, dict) else ""
+                    key = (str(backend.engine_path), str(manifest["engine"]["sha256"]), rgb_p, rgb_s)
+                    if _GLOBAL_TRT_ACTION_MGR.get_engines_if_ready(key) is not None:
+                        skip_cpu = True
+                except Exception:
+                    skip_cpu = False
+            if not skip_cpu:
+                backend._ensure_engine(session_cache)
     else:
         validate_native60(manifest)
         engine = Native60OnnxEngine(paths[engine_name], manifest)

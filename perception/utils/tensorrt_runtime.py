@@ -368,6 +368,7 @@ class _SharedDeviceScratchPool:
         self._ptrs: dict[int, int] = {}
         self._caps: dict[int, int] = {}
         self._owners: dict[int, CudaRuntime] = {}
+        self._quarantined: dict[int, list[tuple[int, CudaRuntime]]] = {}
 
     @property
     def lock(self) -> threading.RLock:
@@ -382,21 +383,33 @@ class _SharedDeviceScratchPool:
             cur_cap = self._caps.get(device_id, 0)
             if cur_ptr and required <= cur_cap:
                 return cur_ptr, cur_cap
-            if cur_ptr:
-                owner = self._owners.get(device_id) or cuda
-                try:
-                    owner.free(cur_ptr)
-                except Exception:
-                    log.debug("shared TRT scratch free failed on device %d", device_id, exc_info=True)
-                self._ptrs[device_id] = 0
-                self._caps[device_id] = 0
+            # Allocate the replacement BEFORE freeing the working buffer so an OOM
+            # during a secondary engine promotion never destroys pose's live scratch!
             new_ptr = cuda.malloc(required)
             self._ptrs[device_id] = new_ptr
             self._caps[device_id] = required
+            old_owner = self._owners.get(device_id) or cuda
             self._owners[device_id] = cuda
+            if cur_ptr:
+                try:
+                    old_owner.free(cur_ptr)
+                except Exception:
+                    log.debug("shared TRT scratch free failed on device %d", device_id, exc_info=True)
             log.info("[tensorrt] shared scratch pool device=%d allocated %.2f MiB",
                      device_id, required / (1024.0 * 1024.0))
             return new_ptr, required
+
+    def quarantine(self, device_id: int) -> None:
+        """Detach active device scratch without freeing when an async stream could not be drained."""
+        with self._lock:
+            ptr = self._ptrs.pop(device_id, 0)
+            self._caps.pop(device_id, None)
+            owner = self._owners.pop(device_id, None)
+            if ptr and owner is not None:
+                self._quarantined.setdefault(device_id, []).append((ptr, owner))
+                log.warning(
+                    "[tensorrt] quarantined un-drained shared scratch on device %d", device_id
+                )
 
     def capacity(self, device_id: int = 0) -> int:
         with self._lock:
@@ -404,6 +417,9 @@ class _SharedDeviceScratchPool:
 
 
 _SHARED_TRT_SCRATCH = _SharedDeviceScratchPool()
+# Strong references to host DMA arrays + CUDA/TensorRT objects from any stream that failed
+# to drain on error, preventing Python GC or C++ destructors from freeing in-flight GPU state.
+_QUARANTINED_CUDA_RESOURCES: list = []
 
 
 # ── TensorRT engine ──────────────────────────────────────────────────────────
@@ -422,7 +438,8 @@ class TensorRTEngine:
 
     def __init__(self, path: str | Path, *, device_id: int = 0,
                  primary_input: str | None = None,
-                 share_device_scratch: bool = True):
+                 share_device_scratch: bool = True,
+                 serialized_bytes: bytes | None = None):
         with memory_stage(log, "trt.engine_import"):
             import tensorrt as trt
 
@@ -437,6 +454,8 @@ class TensorRTEngine:
         self._uses_shared_scratch = False
         self._device_buffers: dict[str, int] = {}
         self._device_capacity: dict[str, int] = {}
+        self._quarantined_buffers: list[int] = []
+        self._stream_poisoned = False
         self._active_profile = 0
         self._active_shape: tuple[int, ...] | None = None
 
@@ -450,7 +469,10 @@ class TensorRTEngine:
                 self._logger = _make_logger(trt)
                 self._runtime = trt.Runtime(self._logger)
             with memory_stage(log, "trt.read_plan"):
-                self.metadata, serialized = read_engine_file(self.path)
+                if serialized_bytes is not None:
+                    self.metadata, serialized = {}, bytes(serialized_bytes)
+                else:
+                    self.metadata, serialized = read_engine_file(self.path)
             with memory_stage(log, "trt.deserialize"):
                 self._engine = self._runtime.deserialize_cuda_engine(serialized)
             del serialized
@@ -624,48 +646,81 @@ class TensorRTEngine:
         with _SHARED_TRT_SCRATCH.lock, self._lock:
             if self._context is None or self._cuda is None:
                 raise TensorRTError(f"TensorRT engine is closed ({self.path})")
+            if self._stream_poisoned:
+                raise TensorRTError(f"TensorRT stream poisoned after failed drain ({self.path})")
             cuda = self._cuda
             context = self._context
-            if shape != self._active_shape:
-                profile = self.select_profile(shape)
-                if profile != self._active_profile:
-                    if not context.set_optimization_profile_async(profile, cuda.stream_handle):
-                        raise TensorRTError(f"failed to select TensorRT profile {profile}")
-                    self._active_profile = profile
-                if not context.set_input_shape(self.input_name, shape):
-                    raise TensorRTError(f"TensorRT rejected input shape {shape} ({self.path})")
-                for name, value in auxiliary.items():
-                    if not context.set_input_shape(name, value.shape):
-                        raise TensorRTShapeError(f"TensorRT rejected auxiliary shape {name}: {value.shape}")
-                self._active_shape = shape
-
-            self._bind_shared_scratch()
-
             outputs: list[np.ndarray] = []
-            for name in self.output_names:
-                output_shape = tuple(int(v) for v in context.get_tensor_shape(name))
-                if any(v < 0 for v in output_shape):
-                    raise TensorRTError(
-                        f"TensorRT produced unresolved output shape {output_shape} for {name}"
-                    )
-                outputs.append(np.empty(output_shape, dtype=self.output_dtypes[name]))
+            submitted = False
+            try:
+                if shape != self._active_shape:
+                    profile = self.select_profile(shape)
+                    if profile != self._active_profile:
+                        submitted = True
+                        if not context.set_optimization_profile_async(profile, cuda.stream_handle):
+                            raise TensorRTError(f"failed to select TensorRT profile {profile}")
+                        self._active_profile = profile
+                    if not context.set_input_shape(self.input_name, shape):
+                        raise TensorRTError(f"TensorRT rejected input shape {shape} ({self.path})")
+                    for name, value in auxiliary.items():
+                        if not context.set_input_shape(name, value.shape):
+                            raise TensorRTShapeError(f"TensorRT rejected auxiliary shape {name}: {value.shape}")
+                    self._active_shape = shape
 
-            input_pointer = self._ensure_capacity(self.input_name, array.nbytes)
-            context.set_tensor_address(self.input_name, input_pointer)
-            for name, output in zip(self.output_names, outputs):
-                context.set_tensor_address(name, self._ensure_capacity(name, output.nbytes))
+                self._bind_shared_scratch()
 
-            cuda.copy_host_to_device(input_pointer, array)
-            for name, value in auxiliary.items():
-                pointer = self._ensure_capacity(name, value.nbytes)
-                context.set_tensor_address(name, pointer)
-                cuda.copy_host_to_device(pointer, value)
-            if not context.execute_async_v3(cuda.stream_handle):
-                raise TensorRTError(f"TensorRT execute_async_v3 failed ({self.path})")
-            for name, output in zip(self.output_names, outputs):
-                cuda.copy_device_to_host(output, self._device_buffers[name])
-            cuda.synchronize()
-            return outputs
+                for name in self.output_names:
+                    output_shape = tuple(int(v) for v in context.get_tensor_shape(name))
+                    if any(v < 0 for v in output_shape):
+                        raise TensorRTError(
+                            f"TensorRT produced unresolved output shape {output_shape} for {name}"
+                        )
+                    outputs.append(np.empty(output_shape, dtype=self.output_dtypes[name]))
+
+                input_pointer = self._ensure_capacity(self.input_name, array.nbytes)
+                context.set_tensor_address(self.input_name, input_pointer)
+                for name, output in zip(self.output_names, outputs):
+                    context.set_tensor_address(name, self._ensure_capacity(name, output.nbytes))
+
+                submitted = True
+                cuda.copy_host_to_device(input_pointer, array)
+                for name, value in auxiliary.items():
+                    pointer = self._ensure_capacity(name, value.nbytes)
+                    context.set_tensor_address(name, pointer)
+                    cuda.copy_host_to_device(pointer, value)
+                if not context.execute_async_v3(cuda.stream_handle):
+                    raise TensorRTError(f"TensorRT execute_async_v3 failed ({self.path})")
+                for name, output in zip(self.output_names, outputs):
+                    cuda.copy_device_to_host(output, self._device_buffers[name])
+                cuda.synchronize()
+                return outputs
+            except Exception:
+                # Drain any already-enqueued stream work BEFORE releasing _SHARED_TRT_SCRATCH.lock;
+                # if drain fails, poison this stream and pin host DMA arrays + device buffers +
+                # CUDA/TRT handles so neither GC nor close() can free in-flight GPU state.
+                if submitted:
+                    try:
+                        cuda.synchronize()
+                    except Exception:
+                        self._stream_poisoned = True
+                        if self._uses_shared_scratch:
+                            _SHARED_TRT_SCRATCH.quarantine(self._device_id)
+                        for ptr in self._device_buffers.values():
+                            if ptr:
+                                self._quarantined_buffers.append(ptr)
+                        _QUARANTINED_CUDA_RESOURCES.append((
+                            array, outputs, auxiliary,
+                            self._cuda, self._context, self._engine, self._runtime,
+                            getattr(self, "_logger", None), dict(self._device_buffers),
+                        ))
+                        self._device_buffers = {}
+                        self._device_capacity = {}
+                        self._context = None
+                        self._engine = None
+                        self._runtime = None
+                        self._cuda = None
+                        log.warning("[tensorrt] stream drain failed; quarantined GPU & host resources on %s", self.path, exc_info=True)
+                raise
 
     def _ensure_capacity(self, name: str, required: int) -> int:
         required = max(1, int(required))
@@ -696,7 +751,8 @@ class TensorRTEngine:
         with lock:
             cuda = getattr(self, "_cuda", None)
             buffers = getattr(self, "_device_buffers", {})
-            if cuda is not None:
+            poisoned = getattr(self, "_stream_poisoned", False)
+            if cuda is not None and not poisoned:
                 for name, pointer in list(buffers.items()):
                     try:
                         cuda.free(pointer)
@@ -710,10 +766,11 @@ class TensorRTEngine:
             self._runtime = None
             if cuda is not None:
                 self._cuda = None
-                try:
-                    cuda.close()
-                except Exception:
-                    log.debug("cudaStreamDestroy failed", exc_info=True)
+                if not poisoned:
+                    try:
+                        cuda.close()
+                    except Exception:
+                        log.debug("cudaStreamDestroy failed", exc_info=True)
 
     def __del__(self):
         try:

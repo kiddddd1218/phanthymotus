@@ -387,6 +387,7 @@ class _PoseNode(Node):
                  activity_suppress_early_none_s: float = 0.0,
                  activity_max_unflushed_s: float = 5.5,
                  activity_skip_stop_flush_if_emitted: bool = False,
+                 activity_gpu_cadence: Optional[dict] = None,
                  segment_backend=None,
                  gesture_tracker: Optional[GestureEventTracker] = None,
                  publish_gesture_events: bool = True,
@@ -430,6 +431,7 @@ class _PoseNode(Node):
         self._activity_suppress_early_none_s = max(0.0, float(activity_suppress_early_none_s or 0.0))
         self._activity_max_unflushed_s = max(0.0, float(activity_max_unflushed_s or 0.0))
         self._activity_skip_stop_flush_if_emitted = bool(activity_skip_stop_flush_if_emitted)
+        self._activity_gpu_cadence = dict(activity_gpu_cadence) if activity_gpu_cadence else None
         self._segment_backend = segment_backend
         self._segment_count = 0
         self._pub_lock = threading.Lock()
@@ -455,7 +457,10 @@ class _PoseNode(Node):
                 min_flush_gap_s=self._activity_min_flush_gap_s,
                 live_motion_thresh=self._activity_live_motion_thresh,
                 skip_stop_flush_if_emitted=self._activity_skip_stop_flush_if_emitted,
+                gpu_cadence=self._activity_gpu_cadence,
             )
+            if getattr(self._segment_backend, "is_gpu_accelerated", False):
+                self._segment_buffer.set_gpu_fast_mode(True)
         else:
             self._segment_buffer = None
         self._trace_first_action = trace_enabled()
@@ -523,6 +528,7 @@ class _PoseNode(Node):
         # both pass the running check and the second orphans the first's worker.
         # perception/README.md § "Plugin Concurrency".
         self._lifecycle_lock = threading.RLock()
+        self._segment_state_lock = threading.Lock()
 
     def request_stop(self) -> None:
         """Signal the worker to wind down without taking the lifecycle lock.
@@ -731,11 +737,17 @@ class _PoseNode(Node):
         pose_ms = (time.perf_counter() - t_pose0) * 1000.0
         self._accept_capture_time(capture_time, capture_clock)
         if self._segment_buffer is not None:
+            is_gpu = bool(getattr(self._segment_backend, "is_gpu_accelerated", False))
+            self._segment_buffer.set_gpu_fast_mode(is_gpu)
+            rgb_gap_s = (
+                float((self._activity_gpu_cadence or {}).get("rgb_interval_s", 0.20))
+                if is_gpu else 0.28
+            )
             rgb_patch = None
             crop_hw = int(getattr(self._segment_backend, "crop_hw", 0) or 0)
             mono_now = float(ingress_mono if ingress_mono is not None else time.monotonic())
             if crop_hw > 0 and (
-                self._rgb_patch_count == 0 or (mono_now - self._last_rgb_patch_mono) >= 0.28
+                self._rgb_patch_count == 0 or (mono_now - self._last_rgb_patch_mono) >= rgb_gap_s
             ):
                 from plugins.official_segment import make_dual_roi_patch
                 with_ctx = (self._rgb_patch_count % 3 == 0)
@@ -761,21 +773,21 @@ class _PoseNode(Node):
         if self._segment_backend is None or self._segment_buffer is None:
             return
         if force_on_stop:
-            popped = self._segment_buffer.pop_for_flush(
+            popped = self._segment_buffer.pop_for_flush_with_gen(
                 time.monotonic(),
                 max_unflushed_s=self._activity_max_unflushed_s,
                 force_on_stop=True,
                 allow_quiet=allow_quiet,
             )
             if popped is not None:
-                self._run_segment_verdict(popped[0], popped[1])
+                self._run_segment_verdict(popped[0], popped[1], popped[2], popped[3])
             return
         use_async = self._seg_thread is not None and self._seg_thread.is_alive()
         if use_async:
             with self._seg_lock:
                 if self._seg_busy or self._seg_pending is not None:
                     return
-        popped = self._segment_buffer.pop_for_flush(
+        popped = self._segment_buffer.pop_for_flush_with_gen(
             time.monotonic(),
             max_unflushed_s=self._activity_max_unflushed_s,
             force_on_stop=False,
@@ -788,7 +800,7 @@ class _PoseNode(Node):
                 self._seg_pending = popped
             self._seg_event.set()
             return
-        self._run_segment_verdict(popped[0], popped[1])
+        self._run_segment_verdict(popped[0], popped[1], popped[2], popped[3])
 
     def _segment_worker(self) -> None:
         """Background action+RGB worker so CPU ORT never stalls GPU pose ingestion."""
@@ -804,22 +816,41 @@ class _PoseNode(Node):
                     continue
                 self._seg_busy = True
             try:
-                self._run_segment_verdict(job[0], job[1])
+                self._run_segment_verdict(
+                    job[0], job[1],
+                    job[2] if len(job) >= 3 else None,
+                    job[3] if len(job) >= 4 else None,
+                )
             except Exception as error:
+                if self._segment_buffer is not None:
+                    self._segment_buffer.note_flush_done(
+                        time.monotonic(),
+                        published=False,
+                        generation=job[2] if len(job) >= 3 else None,
+                        trigger=job[1],
+                        obs_count=len(job[0]),
+                        obs_seq=job[3] if len(job) >= 4 else None,
+                    )
                 log.warning(f"[pose] async segment verdict failed: {error}")
             finally:
                 with self._seg_lock:
                     self._seg_busy = False
                 del job
 
-    def _run_segment_verdict(self, records: list, trigger: str) -> None:
+    def _run_segment_verdict(self, records: list, trigger: str, seg_gen=None, obs_seq=None) -> None:
         started = time.perf_counter()
         result = self._segment_backend.recognize_segment(records, trigger=trigger)
         done_mono = time.monotonic()
         infer_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        seg_buf = self._segment_buffer
+        if seg_buf is not None and seg_gen is not None and seg_buf.generation != seg_gen:
+            return
         if result is None:
-            if self._segment_buffer is not None:
-                self._segment_buffer.note_flush_done(done_mono)
+            if seg_buf is not None:
+                seg_buf.note_flush_done(
+                    done_mono, published=False, generation=seg_gen, trigger=trigger,
+                    obs_count=len(records), obs_seq=obs_seq,
+                )
             return
         act = result.get("activity") or {}
         if len(records) >= 2:
@@ -833,30 +864,34 @@ class _PoseNode(Node):
         # before the actor starts moving; genuine `'none'` clips emit cleanly once wall/clip
         # span >= suppress_early_none_s (or at `quiet_confirm` / `stop_flush` / >= 0.90 conf).
         is_none = (act.get("official_id") == 38 or act.get("name") == "none")
+        ev_rt = (result.get("evidence") or {}).get("action_runtime", "onnx_cpu")
+        eff_suppress_s = (
+            float((self._activity_gpu_cadence or {}).get("suppress_early_none_s", self._activity_suppress_early_none_s))
+            if ev_rt == "tensorrt_gpu"
+            else self._activity_suppress_early_none_s
+        )
         if (
-            self._activity_suppress_early_none_s > 0.0
+            eff_suppress_s > 0.0
             and trigger in ("live_segment", "live_segment_ske")
             and is_none
-            and span_s < self._activity_suppress_early_none_s
+            and span_s < eff_suppress_s
             and float(act.get("score", 0.0) or 0.0) < 0.90
         ):
-            if self._segment_buffer is not None:
-                self._segment_buffer.note_flush_done(done_mono, suppressed_early_none=True)
+            if seg_buf is not None:
+                seg_buf.note_flush_done(
+                    done_mono,
+                    suppressed_early_none=True,
+                    published=False,
+                    generation=seg_gen,
+                    trigger=trigger,
+                    obs_count=len(records),
+                    obs_seq=obs_seq,
+                )
             return
-        if self._segment_buffer is not None:
-            self._segment_buffer.note_flush_done(done_mono)
-        # Only carry mature NON-'none' verdicts forward onto subsequent pose frames.
-        # Early `live_segment` flushes and `'none'` (ID 38) verdicts still emit their own
-        # /poses message immediately (preserving 100% accuracy on short/genuine-'none' clips)
-        # without letting lead-in or tail standing-still `'none'` outvote the true action!
-        if trigger not in ("live_segment", "live_segment_ske") and not is_none:
-            self._last_segment_activity = result.get("activity")
         wh = result["image_wh"]
         width, height = int(wh[0]), int(wh[1])
         half_w, half_h = max(width / 2.0, 1.0), max(height / 2.0, 1.0)
         evidence = {**result["evidence"], "inference_ms": infer_ms}
-        self._last_prediction = evidence
-        self._segment_count += 1
 
         boxes = result["boxes"]
         scores = result["scores"]
@@ -880,12 +915,32 @@ class _PoseNode(Node):
                     "evidence": evidence,
                 },
             })
-        self._last_actions = {
-            p["id"]: (p["verdict"].get("activity") or {}).get("name")
-                     or p["verdict"].get("posture") or "unknown"
-            for p in persons
-        }
-        self._publish(persons, emit_gestures=False, publish_skeleton=False, count_frame=False)
+        state_lock = getattr(self, "_segment_state_lock", None)
+        if state_lock is None:
+            state_lock = threading.Lock()
+        with state_lock:
+            if seg_buf is not None and seg_gen is not None and seg_buf.generation != seg_gen:
+                return
+            self._publish(persons, emit_gestures=False, publish_skeleton=False, count_frame=False)
+            # Update segment state & published count ONLY after ROS publish succeeds for the same generation.
+            if seg_buf is not None:
+                seg_buf.note_flush_done(
+                    done_mono,
+                    published=bool(act),
+                    generation=seg_gen,
+                    trigger=trigger,
+                    obs_count=len(records),
+                    obs_seq=obs_seq,
+                )
+            if trigger not in ("live_segment", "live_segment_ske") and not is_none:
+                self._last_segment_activity = result.get("activity")
+            self._last_prediction = evidence
+            self._segment_count += 1
+            self._last_actions = {
+                p["id"]: (p["verdict"].get("activity") or {}).get("name")
+                         or p["verdict"].get("posture") or "unknown"
+                for p in persons
+            }
 
     # ── payload construction ─────────────────────────────────────────────
 
@@ -899,19 +954,23 @@ class _PoseNode(Node):
             raise ValueError("nonfinite capture timestamp")
         if self._processed_capture_time is not None and (
                 clock != self._processed_capture_clock or timestamp <= self._processed_capture_time):
-            self._tracker.reset()
-            if self._gesture_tracker is not None:
-                self._gesture_tracker.reset()
-            if self._hand_channel is not None:
-                self._hand_channel.reset()
-            seg_buf = getattr(self, "_segment_buffer", None)
-            if seg_buf is not None:
-                seg_buf.reset()
-            self._last_prediction = {}
-            self._last_actions = {}
-            self._last_segment_activity = None
-            self._last_rgb_patch_mono = 0.0
-            self._rgb_patch_count = 0
+            state_lock = getattr(self, "_segment_state_lock", None)
+            if state_lock is None:
+                state_lock = threading.Lock()
+            with state_lock:
+                self._tracker.reset()
+                if self._gesture_tracker is not None:
+                    self._gesture_tracker.reset()
+                if self._hand_channel is not None:
+                    self._hand_channel.reset()
+                seg_buf = getattr(self, "_segment_buffer", None)
+                if seg_buf is not None:
+                    seg_buf.reset()
+                self._last_prediction = {}
+                self._last_actions = {}
+                self._last_segment_activity = None
+                self._last_rgb_patch_mono = 0.0
+                self._rgb_patch_count = 0
         self._processed_capture_time, self._processed_capture_clock = timestamp, clock
 
     def _describe(self, boxes, scores, keypoints, frame, now_wall: float) -> list:
@@ -1456,6 +1515,21 @@ class PosePerceptionPlugin:
             plugin_cfg.get("activity_max_unflushed_s", 5.5) or 0.0))
         self._activity_skip_stop_flush_if_emitted = bool(
             plugin_cfg.get("activity_skip_stop_flush_if_emitted", False))
+        self._activity_use_tensorrt = bool(
+            plugin_cfg.get("activity_use_tensorrt", False))
+        self._activity_gpu_cadence = {
+            "first_live_s": max(0.0, float(plugin_cfg.get("activity_gpu_first_live_s", 0.55) or 0.55)),
+            "first_live_fallback_s": max(0.0, float(plugin_cfg.get("activity_gpu_first_live_fallback_s", 0.85) or 0.85)),
+            "max_unflushed_s": max(0.0, float(plugin_cfg.get("activity_gpu_max_unflushed_s", 0.95) or 0.95)),
+            "min_flush_gap_s": max(0.0, float(plugin_cfg.get("activity_gpu_min_flush_gap_s", 0.65) or 0.65)),
+            "suppress_early_none_s": max(0.0, float(plugin_cfg.get("activity_gpu_suppress_early_none_s", 0.90) or 0.90)),
+            "rgb_interval_s": max(0.05, float(plugin_cfg.get("activity_gpu_rgb_interval_s", 0.20) or 0.20)),
+            "min_motion_frames": 1,
+            "min_first_poses": 3,
+            "min_fallback_poses": 2,
+            "taper_after_flushes": 5,
+            "taper_mult": 1.50,
+        }
         # Why a temporal backend may be unavailable, kept so `info` can say it
         # instead of the card looking like it chose the geometry on purpose.
         self._backend_fallback: Optional[str] = None
@@ -1544,6 +1618,9 @@ class PosePerceptionPlugin:
                 "activity_max_unflushed_s", self._activity_max_unflushed_s) or 0.0)),
             "activity_skip_stop_flush_if_emitted": bool(icfg.get(
                 "activity_skip_stop_flush_if_emitted", self._activity_skip_stop_flush_if_emitted)),
+            "activity_use_tensorrt": bool(icfg.get(
+                "activity_use_tensorrt", self._activity_use_tensorrt)),
+            "activity_gpu_cadence": dict(self._activity_gpu_cadence),
             "publish_gesture_events": bool(icfg.get(
                 "publish_gesture_events", self._publish_gesture_events)),
             "gesture_whitelist": (_gesture_whitelist(icfg["gesture_whitelist"])
@@ -1693,7 +1770,22 @@ class PosePerceptionPlugin:
                 window_s=merged["action_window_s"],
                 min_score=merged["official_action_min_score"],
             )
-            backend._ensure_engine(self._official_onnx_sessions)
+            skip_cpu_warmup = False
+            if merged.get("activity_mode") == "segment" and merged.get("activity_use_tensorrt", False):
+                try:
+                    from plugins.trt_action_cache import _GLOBAL_TRT_ACTION_MGR
+                    manifest = backend.manifest or {}
+                    eng = manifest.get("engine") or {}
+                    rgb = manifest.get("rgb_engine")
+                    rgb_p = str((backend.path.parent / rgb["file"]).resolve()) if isinstance(rgb, dict) and rgb.get("file") else ""
+                    rgb_sha = str(rgb.get("sha256", "")) if isinstance(rgb, dict) else ""
+                    key = (str(backend.engine_path), str(eng.get("sha256", "")), rgb_p, rgb_sha)
+                    if _GLOBAL_TRT_ACTION_MGR.get_engines_if_ready(key) is not None:
+                        skip_cpu_warmup = True
+                except Exception:
+                    skip_cpu_warmup = False
+            if not skip_cpu_warmup:
+                backend._ensure_engine(self._official_onnx_sessions)
             return backend
         try:
             return build_backend(
@@ -2084,8 +2176,13 @@ class PosePerceptionPlugin:
             if (merged.get("activity_mode") == "segment"
                     and getattr(classifier, "uses_official_taxonomy", False)):
                 from plugins.official_segment import OfficialSegmentMultimodalBackend
-                segment_backend = OfficialSegmentMultimodalBackend(classifier)
-                if segment_backend.has_rgb:
+                segment_backend = OfficialSegmentMultimodalBackend(
+                    classifier,
+                    use_tensorrt=merged["activity_use_tensorrt"],
+                    serialize_trt_loads=bool(self._plugin_cfg.get("serialize_engine_loads", True)),
+                    onnx_session_cache=self._official_onnx_sessions,
+                )
+                if segment_backend.has_rgb and not segment_backend.is_gpu_accelerated:
                     segment_backend._ensure_rgb_engine()
             suffix = node_key.replace("/", "_").replace("-", "_").lstrip("_")
             node = _PoseNode(
@@ -2108,6 +2205,7 @@ class PosePerceptionPlugin:
                 activity_suppress_early_none_s=merged["activity_suppress_early_none_s"],
                 activity_max_unflushed_s=merged["activity_max_unflushed_s"],
                 activity_skip_stop_flush_if_emitted=merged["activity_skip_stop_flush_if_emitted"],
+                activity_gpu_cadence=merged["activity_gpu_cadence"],
                 segment_backend=segment_backend,
                 gesture_tracker=self._gesture_tracker_for(merged),
                 publish_gesture_events=merged["publish_gesture_events"],

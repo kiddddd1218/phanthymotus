@@ -96,6 +96,7 @@ class SegmentObservationBuffer:
         min_flush_gap_s: float = 0.0,
         live_motion_thresh: float = 0.0,
         skip_stop_flush_if_emitted: bool = False,
+        gpu_cadence: Optional[dict] = None,
     ):
         self.quiet_s = max(0.05, float(quiet_s))
         self.max_s = max(2.0, float(max_s))
@@ -106,6 +107,8 @@ class SegmentObservationBuffer:
         self.min_flush_gap_s = max(0.0, float(min_flush_gap_s or 0.0))
         self.live_motion_thresh = max(0.0, float(live_motion_thresh or 0.0))
         self.skip_stop_flush_if_emitted = bool(skip_stop_flush_if_emitted)
+        self._gpu_cadence = dict(gpu_cadence) if gpu_cadence else None
+        self._gpu_fast_mode = False
         self._lock = threading.Lock()
         self._records = deque()
         self._last_ingress_mono = 0.0
@@ -113,13 +116,28 @@ class SegmentObservationBuffer:
         self._last_flush_mono = 0.0
         self._last_flush_done_mono = 0.0
         self._emitted_for_segment = 0
-        self._last_emitted_obs_count = 0
+        self._published_for_segment = 0
+        self._obs_seq = 0
+        self._last_emitted_obs_seq = 0
         self._last_emitted_was_quiet = False
+        self._last_quiet_attempted_seq = 0
+        self._last_quiet_published_seq = 0
+        self._quiet_fail_count = 0
+        self._generation = 0
         self._ewma_pose_ms = 0.0
         self._anchor_kp = None
         self._anchor_bh = 0.0
         self._max_motion_disp = 0.0
         self._motion_frames = 0
+
+    def set_gpu_fast_mode(self, enabled: bool) -> None:
+        with self._lock:
+            self._gpu_fast_mode = bool(enabled) and (self._gpu_cadence is not None)
+
+    @property
+    def gpu_fast_mode(self) -> bool:
+        with self._lock:
+            return self._gpu_fast_mode
 
     def note_ingress(self, now_mono: float) -> None:
         with self._lock:
@@ -127,14 +145,43 @@ class SegmentObservationBuffer:
                 self._first_ingress_mono = float(now_mono)
             self._last_ingress_mono = float(now_mono)
 
-    def note_flush_done(self, done_mono: float, *, suppressed_early_none: bool = False) -> None:
+    @property
+    def generation(self) -> int:
+        with self._lock:
+            return self._generation
+
+    def note_flush_done(
+        self,
+        done_mono: float,
+        *,
+        suppressed_early_none: bool = False,
+        published: Optional[bool] = None,
+        generation: Optional[int] = None,
+        trigger: Optional[str] = None,
+        obs_count: Optional[int] = None,
+        obs_seq: Optional[int] = None,
+    ) -> None:
         """Record async flush completion so min_flush_gap_s caps CPU ORT duty cycle."""
         with self._lock:
+            if generation is not None and int(generation) != self._generation:
+                return
             t_done = float(done_mono)
             if t_done > self._last_flush_done_mono:
                 self._last_flush_done_mono = t_done
-            if suppressed_early_none and self._emitted_for_segment > 0:
-                self._emitted_for_segment -= 1
+            did_publish = (not suppressed_early_none) if published is None else bool(published)
+            if did_publish:
+                self._published_for_segment += 1
+                if trigger == "quiet_confirm":
+                    seq = int(obs_seq) if obs_seq is not None else self._last_quiet_attempted_seq
+                    if seq > self._last_quiet_published_seq:
+                        self._last_quiet_published_seq = seq
+                    self._quiet_fail_count = 0
+            else:
+                if self._emitted_for_segment > 0:
+                    self._emitted_for_segment -= 1
+                if trigger == "quiet_confirm":
+                    self._quiet_fail_count += 1
+                    self._last_emitted_was_quiet = False
 
     def record_observation(
         self,
@@ -191,6 +238,8 @@ class SegmentObservationBuffer:
                         if self.live_motion_thresh > 0.0 and mx >= self.live_motion_thresh:
                             self._motion_frames += 1
             self._records.append(rec)
+            self._obs_seq += 1
+            self._quiet_fail_count = 0
             cutoff = float(capture_t) - self.max_s
             while len(self._records) > 2 and self._records[0][0] < cutoff:
                 self._records.popleft()
@@ -212,7 +261,7 @@ class SegmentObservationBuffer:
         with self._lock:
             if not self._records or self._last_ingress_mono <= 0.0:
                 return default_s
-            if len(self._records) <= self._last_emitted_obs_count and self._last_emitted_was_quiet:
+            if self._obs_seq <= self._last_quiet_attempted_seq and (self._last_emitted_was_quiet or self._quiet_fail_count >= 2):
                 return default_s
             rem = (self._last_ingress_mono + self.quiet_s) - float(now_mono)
             return max(0.005, min(default_s, rem))
@@ -226,37 +275,59 @@ class SegmentObservationBuffer:
         allow_quiet: bool = True,
     ):
         """Return `(records_list, trigger_kind)` when ready to emit, else `None`."""
+        popped = self.pop_for_flush_with_gen(
+            now_mono,
+            max_unflushed_s=max_unflushed_s,
+            force_on_stop=force_on_stop,
+            allow_quiet=allow_quiet,
+        )
+        return (popped[0], popped[1]) if popped is not None else None
+
+    def pop_for_flush_with_gen(
+        self,
+        now_mono: float,
+        *,
+        max_unflushed_s: float = 0.0,
+        force_on_stop: bool = False,
+        allow_quiet: bool = True,
+    ):
+        """Return `(records_list, trigger_kind, generation, obs_seq)` when ready to emit, else `None`."""
         with self._lock:
+            gen = self._generation
+            seq = self._obs_seq
             n = len(self._records)
             if n == 0:
                 return None
             if force_on_stop:
-                if self._emitted_for_segment > 0 and (
-                    self.skip_stop_flush_if_emitted
-                    or (n <= self._last_emitted_obs_count and self._last_emitted_was_quiet)
+                if (
+                    (self._published_for_segment > 0 and self.skip_stop_flush_if_emitted)
+                    or (self._published_for_segment > 0 and seq <= self._last_quiet_published_seq)
                 ):
                     return None
                 snap = list(self._records)
                 self._records.clear()
                 self._emitted_for_segment += 1
-                self._last_emitted_obs_count = 0
+                self._last_emitted_obs_seq = seq
                 self._last_emitted_was_quiet = True
                 self._last_flush_mono = float(now_mono)
-                return snap, "stop_flush"
+                return snap, "stop_flush", gen, seq
 
             quiet_elapsed = float(now_mono) - self._last_ingress_mono
             if allow_quiet and self._last_ingress_mono > 0.0 and quiet_elapsed >= self.quiet_s:
-                if n > self._last_emitted_obs_count or not self._last_emitted_was_quiet:
-                    # Emit over the FULL accumulated clip trajectory and preserve `_records`
-                    # so mid-clip network/CPU pauses never wipe earlier motion into a 1-frame
-                    # static 'none' fragment. `stop()` resets the buffer between clips, and an
-                    # extended >=4.0s pause resets continuous robot streams cleanly below.
+                new_obs = seq > self._last_quiet_attempted_seq
+                retry_quiet = (
+                    seq > self._last_quiet_published_seq
+                    and not self._last_emitted_was_quiet
+                    and self._quiet_fail_count < 2
+                )
+                if new_obs or retry_quiet:
                     snap = list(self._records)
                     self._emitted_for_segment += 1
-                    self._last_emitted_obs_count = n
+                    self._last_emitted_obs_seq = seq
+                    self._last_quiet_attempted_seq = seq
                     self._last_emitted_was_quiet = True
                     self._last_flush_mono = float(now_mono)
-                    return snap, "quiet_confirm"
+                    return snap, "quiet_confirm", gen, seq
                 if quiet_elapsed >= max(4.0, self.quiet_s * 6.0):
                     self._records.clear()
                     self._last_ingress_mono = 0.0
@@ -264,8 +335,14 @@ class SegmentObservationBuffer:
                     self._last_flush_mono = 0.0
                     self._last_flush_done_mono = 0.0
                     self._emitted_for_segment = 0
-                    self._last_emitted_obs_count = 0
+                    self._published_for_segment = 0
+                    self._obs_seq = 0
+                    self._last_emitted_obs_seq = 0
                     self._last_emitted_was_quiet = False
+                    self._last_quiet_attempted_seq = 0
+                    self._last_quiet_published_seq = 0
+                    self._quiet_fail_count = 0
+                    self._generation += 1
                     self._anchor_kp = None
                     self._anchor_bh = 0.0
                     self._max_motion_disp = 0.0
@@ -276,64 +353,75 @@ class SegmentObservationBuffer:
             # `_records`). When `live_motion_thresh > 0`, waits past static standing lead-ins
             # until real skeleton motion is detected (or `first_live_fallback_s` is reached for
             # genuinely motionless `none` clips / micro-finger gestures).
+            gcfg = self._gpu_cadence if self._gpu_fast_mode else None
+            eff_first_s = float(gcfg.get("first_live_s", self.first_live_s)) if gcfg else self.first_live_s
+            eff_first_fb = float(gcfg.get("first_live_fallback_s", self.first_live_fallback_s)) if gcfg else self.first_live_fallback_s
+            eff_min_gap_base = float(gcfg.get("min_flush_gap_s", self.min_flush_gap_s)) if gcfg else self.min_flush_gap_s
+            eff_max_unf_base = float(gcfg.get("max_unflushed_s", max_unflushed_s)) if (gcfg and float(max_unflushed_s) > 0.0) else float(max_unflushed_s)
+            min_motion_frames = int(gcfg.get("min_motion_frames", 2)) if gcfg else 2
+            min_first_n = int(gcfg.get("min_first_poses", 4)) if gcfg else 4
+            min_fb_n = int(gcfg.get("min_fallback_poses", 3)) if gcfg else 3
             if (
-                self.first_live_s > 0.0
+                eff_first_s > 0.0
                 and self._emitted_for_segment == 0
                 and self._first_ingress_mono > 0.0
             ):
                 elapsed_first = float(now_mono) - self._first_ingress_mono
-                # Short cooldown (0.20s) after a suppressed early-'none' flush so 5-7s clips
+                # Short cooldown (<=0.20s) after a suppressed early-'none' flush so short/mid clips
                 # still complete a fresh retry before EOF without stalling.
+                retry_cool = 0.12 if gcfg else min(0.25, max(0.15, eff_min_gap_base * 0.15))
                 gap_ok = (
                     self._last_flush_done_mono <= 0.0
-                    or (float(now_mono) - self._last_flush_done_mono) >= min(0.25, max(0.15, self.min_flush_gap_s * 0.15))
+                    or (float(now_mono) - self._last_flush_done_mono) >= retry_cool
                 )
                 if gap_ok:
                     if self.live_motion_thresh > 0.0:
                         motion_ready = (
-                            elapsed_first >= self.first_live_s
-                            and n >= 4
-                            and self._motion_frames >= 2
+                            elapsed_first >= eff_first_s
+                            and n >= min_first_n
+                            and self._motion_frames >= min_motion_frames
                         )
                         fallback_ready = (
-                            elapsed_first >= self.first_live_fallback_s
-                            and n >= 3
+                            elapsed_first >= eff_first_fb
+                            and n >= min_fb_n
                         )
                         fire_first = motion_ready or fallback_ready
                     else:
-                        fire_first = (elapsed_first >= self.first_live_s and n >= 2)
+                        fire_first = (elapsed_first >= eff_first_s and n >= 2)
                     if fire_first:
                         snap = list(self._records)
                         self._emitted_for_segment += 1
-                        self._last_emitted_obs_count = n
+                        self._last_emitted_obs_seq = seq
                         self._last_emitted_was_quiet = False
                         self._last_flush_mono = float(now_mono)
-                        return snap, "live_segment"
+                        return snap, "live_segment", gen, seq
 
             # Slow CPU pose safety-net emission for 1-2 frame clips under heavy CPU starvation.
             if self._emitted_for_segment == 0 and n >= 1 and self._ewma_pose_ms >= 420.0:
                 snap = list(self._records)
                 self._emitted_for_segment += 1
-                self._last_emitted_obs_count = n
+                self._last_emitted_obs_seq = seq
                 self._last_emitted_was_quiet = False
                 self._last_flush_mono = float(now_mono)
-                return snap, "live_segment_ske"
+                return snap, "live_segment_ske", gen, seq
 
             if self._emitted_for_segment == 0 and n >= 2 and self._ewma_pose_ms >= 380.0:
                 snap = list(self._records)
                 self._emitted_for_segment += 1
-                self._last_emitted_obs_count = n
+                self._last_emitted_obs_seq = seq
                 self._last_emitted_was_quiet = False
                 self._last_flush_mono = float(now_mono)
-                return snap, "live_segment_ske"
+                return snap, "live_segment_ske", gen, seq
 
             ref_mono = self._last_flush_mono if self._last_flush_mono > 0.0 else self._first_ingress_mono
-            min_new = 2 if (self.first_live_s > 0.0 and self._emitted_for_segment > 0) else 1
-            # Soft 1.75x late-flush taper for Flush #3+ on long (12-31s) clips: keeps Flush #1/#2
-            # fast while eliminating redundant 5th/6th flushes that add Jetson thermal load.
-            taper = 1.75 if self._emitted_for_segment >= 2 else 1.0
-            eff_gap = self.min_flush_gap_s * taper
-            eff_max_unf = float(max_unflushed_s) * taper
+            min_new = 2 if (eff_first_s > 0.0 and self._emitted_for_segment > 0) else 1
+            # Soft late-flush taper: CPU ORT tapers 1.75x at Flush #3+ to cut thermal load;
+            # TensorRT GPU (~5 ms/flush) stays crisp through Flush #5, then tapers 1.50x.
+            taper_after = int(gcfg.get("taper_after_flushes", 5)) if gcfg else 2
+            taper_mult = float(gcfg.get("taper_mult", 1.50)) if gcfg else 1.75
+            taper = taper_mult if self._emitted_for_segment >= taper_after else 1.0
+            eff_gap = eff_min_gap_base * taper
+            eff_max_unf = eff_max_unf_base * taper
             post_done_ok = (
                 eff_gap <= 0.0
                 or self._last_flush_done_mono <= 0.0
@@ -342,17 +430,17 @@ class SegmentObservationBuffer:
             if (
                 eff_max_unf > 0.0
                 and post_done_ok
-                and (n - self._last_emitted_obs_count) >= min_new
+                and (seq - self._last_emitted_obs_seq) >= min_new
                 and n >= 2
                 and ref_mono > 0.0
                 and (float(now_mono) - ref_mono) >= eff_max_unf
             ):
                 snap = list(self._records)
                 self._emitted_for_segment += 1
-                self._last_emitted_obs_count = n
+                self._last_emitted_obs_seq = seq
                 self._last_emitted_was_quiet = False
                 self._last_flush_mono = float(now_mono)
-                return snap, "continuous_fallback"
+                return snap, "continuous_fallback", gen, seq
             return None
 
     def reset(self) -> None:
@@ -363,8 +451,14 @@ class SegmentObservationBuffer:
             self._last_flush_mono = 0.0
             self._last_flush_done_mono = 0.0
             self._emitted_for_segment = 0
-            self._last_emitted_obs_count = 0
+            self._published_for_segment = 0
+            self._obs_seq = 0
+            self._last_emitted_obs_seq = 0
             self._last_emitted_was_quiet = False
+            self._last_quiet_attempted_seq = 0
+            self._last_quiet_published_seq = 0
+            self._quiet_fail_count = 0
+            self._generation += 1
             self._ewma_pose_ms = 0.0
             self._anchor_kp = None
             self._anchor_bh = 0.0
@@ -475,23 +569,50 @@ def make_dual_roi_patch(
     pts = _extended_wrists(kp, w, h, extension=0.35)
     if len(pts) == 2:
         (_, wx1, wy1), (_, wx2, wy2) = pts
-        dist = float(math.hypot(wx1 - wx2, wy1 - wy2))
-        if dist <= 0.45 * p_side:
-            hx, hy = 0.5 * (wx1 + wx2), 0.5 * (wy1 + wy2)
-            hs = min(max(dist + 0.32 * p_side, 0.36 * p_side, 96.0), 1.10 * p_side)
-        else:
-            # Workspace crop enclosing both hands + upper chest/table
-            sh = [(float(kp[i, 0]), float(kp[i, 1])) for i in (5, 6) if kp[i, 2] > 0.20]
-            anchors = [(wx1, wy1), (wx2, wy2)]
-            if len(sh) == 2:
-                anchors.append((0.5 * (sh[0][0] + sh[1][0]), 0.5 * (sh[0][1] + sh[1][1]) + 0.15 * p_side))
-            ax, ay = [a[0] for a in anchors], [a[1] for a in anchors]
-            hx, hy = 0.5 * (min(ax) + max(ax)), 0.5 * (min(ay) + max(ay))
-            span = max(max(ax) - min(ax), max(ay) - min(ay))
-            hs = min(max(span + 0.26 * p_side, 0.50 * p_side, 112.0), 1.12 * p_side)
+        # Fix #2 (one-handed active-hand zoom): classify raised-vs-idle posture strictly
+        # from RAW COCO wrists (kp[9], kp[10]) + visible shoulders/hips (never extrapolated/
+        # clipped points, which could falsely push a lower working wrist past hip_y), then
+        # center the tight crop on the extrapolated raised wrist!
+        sh_y_vals = [float(kp[i, 1]) for i in (5, 6) if kp[i, 2] > 0.25]
+        hip_y_vals = [float(kp[i, 1]) for i in (11, 12) if kp[i, 2] > 0.25]
+        one_hand_raised = False
+        # Require at least one visible hip so cropped/half-body shots never fabricate a high hip_y
+        # and accidentally exclude a second working hand.
+        if sh_y_vals and hip_y_vals and kp[9, 2] > 0.25 and kp[10, 2] > 0.25:
+            sh_y = sum(sh_y_vals) / len(sh_y_vals)
+            hip_y = sum(hip_y_vals) / len(hip_y_vals)
+            torso_h = max(hip_y - sh_y, 0.20 * body_side)
+            raw_l_y, raw_r_y = float(kp[9, 1]), float(kp[10, 1])
+            if raw_l_y <= raw_r_y:
+                hi_raw_y, lo_raw_y, hi_ext = raw_l_y, raw_r_y, pts[0]
+            else:
+                hi_raw_y, lo_raw_y, hi_ext = raw_r_y, raw_l_y, pts[1]
+            if (
+                (lo_raw_y - hi_raw_y) >= 0.48 * torso_h
+                and lo_raw_y >= hip_y - 0.12 * torso_h
+                and hi_raw_y <= sh_y + 0.50 * torso_h
+            ):
+                one_hand_raised = True
+                hx, hy = hi_ext[1], hi_ext[2]
+                hs = min(max(0.32 * p_side, 80.0), 0.46 * p_side)
+        if not one_hand_raised:
+            dist = float(math.hypot(wx1 - wx2, wy1 - wy2))
+            if dist <= 0.45 * p_side:
+                hx, hy = 0.5 * (wx1 + wx2), 0.5 * (wy1 + wy2)
+                hs = min(max(dist + 0.32 * p_side, 0.36 * p_side, 96.0), 1.10 * p_side)
+            else:
+                # Workspace crop enclosing both hands + upper chest/table
+                sh = [(float(kp[i, 0]), float(kp[i, 1])) for i in (5, 6) if kp[i, 2] > 0.20]
+                anchors = [(wx1, wy1), (wx2, wy2)]
+                if len(sh) == 2:
+                    anchors.append((0.5 * (sh[0][0] + sh[1][0]), 0.5 * (sh[0][1] + sh[1][1]) + 0.15 * p_side))
+                ax, ay = [a[0] for a in anchors], [a[1] for a in anchors]
+                hx, hy = 0.5 * (min(ax) + max(ax)), 0.5 * (min(ay) + max(ay))
+                span = max(max(ax) - min(ax), max(ay) - min(ay))
+                hs = min(max(span + 0.26 * p_side, 0.50 * p_side, 112.0), 1.12 * p_side)
     elif len(pts) == 1:
         _, hx, hy = pts[0]
-        hs = max(0.40 * p_side, 96.0)
+        hs = min(max(0.34 * p_side, 80.0), 0.48 * p_side)
     else:
         hx, hy, hs = cx, cy - 0.10 * p_side, max(0.48 * p_side, 112.0)
 
@@ -562,6 +683,67 @@ def fuse_calibrated_router(
     return (out / out.sum()).astype(np.float32)
 
 
+def _read_onnx_metadata_props(path: Path) -> dict:
+    """Zero-dependency reader for ONNX ModelProto.metadata_props (field 14)."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return {}
+    n = len(data)
+
+    def _varint(buf: bytes, i: int):
+        val, shift = 0, 0
+        while i < len(buf):
+            b = buf[i]; i += 1
+            val |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                return val, i
+            shift += 7
+        return 0, len(buf)
+
+    props = {}
+    pos = 0
+    while pos < n:
+        tag, pos = _varint(data, pos)
+        field, wt = tag >> 3, tag & 7
+        if wt == 0:
+            _, pos = _varint(data, pos)
+        elif wt == 1:
+            pos += 8
+        elif wt == 2:
+            ln, pos = _varint(data, pos)
+            end = min(n, pos + ln)
+            if field == 14:
+                ep, k, v = pos, "", ""
+                while ep < end:
+                    et, ep = _varint(data, ep)
+                    ef, ewt = et >> 3, et & 7
+                    if ewt == 2:
+                        el, ep = _varint(data, ep)
+                        s = data[ep:min(end, ep + el)].decode("utf-8", errors="ignore")
+                        ep += el
+                        if ef == 1:
+                            k = s
+                        elif ef == 2:
+                            v = s
+                    elif ewt == 0:
+                        _, ep = _varint(data, ep)
+                    elif ewt == 1:
+                        ep += 8
+                    elif ewt == 5:
+                        ep += 4
+                    else:
+                        break
+                if k:
+                    props[k] = v
+            pos = end
+        elif wt == 5:
+            pos += 4
+        else:
+            break
+    return props
+
+
 class _RgbOnnxEngine:
     """1-thread CPU ONNX Runtime session for compact Dual-ROI + Context RGB student."""
 
@@ -628,6 +810,13 @@ class OfficialRgbSessionCache:
                 self._engine, self._key = engine, key
             return self._engine
 
+    def drop(self) -> None:
+        with self._lock:
+            self._engine = None
+            self._key = None
+        gc.collect()
+        release_idle_heap()
+
 
 _GLOBAL_RGB_CACHE = OfficialRgbSessionCache()
 
@@ -670,12 +859,28 @@ def build_rgb_tensor_from_patches(
 class OfficialSegmentMultimodalBackend:
     """Whole-segment recognizer combining OfficialActionBackend + optional Dual-ROI RGB + PoE Router."""
 
-    def __init__(self, action_backend, *, rgb_engine: Optional[_RgbOnnxEngine] = None, router_cfg: Optional[dict] = None):
+    def __init__(
+        self,
+        action_backend,
+        *,
+        rgb_engine: Optional[_RgbOnnxEngine] = None,
+        router_cfg: Optional[dict] = None,
+        use_tensorrt: bool = False,
+        serialize_trt_loads: bool = True,
+        onnx_session_cache=None,
+    ):
         self.action_backend = action_backend
         self.labels = canonical_labels()
         self._rgb_engine = rgb_engine
+        self._rgb_engine_injected = rgb_engine is not None
+        self._cpu_lock = threading.Lock()
         self.router_cfg = router_cfg
         self.last_error: Optional[str] = None
+        self._onnx_session_cache = onnx_session_cache
+        self._use_tensorrt = bool(use_tensorrt)
+        self._serialize_trt_loads = bool(serialize_trt_loads)
+        self._trt_mgr = None
+        self._trt_key = None
 
         manifest = getattr(action_backend, "manifest", {}) or {}
         self._rgb_spec = manifest.get("rgb_engine")
@@ -699,28 +904,106 @@ class OfficialSegmentMultimodalBackend:
         else:
             self._rgb_path = None
 
+        if self._use_tensorrt:
+            self._maybe_start_trt_promotion()
+
+    def _maybe_start_trt_promotion(self) -> None:
+        manifest = getattr(self.action_backend, "manifest", {}) or {}
+        eng_spec = manifest.get("engine") or {}
+        if eng_spec.get("kind") != "onnx_cpu":
+            return
+        act_path = getattr(self.action_backend, "engine_path", None)
+        act_sha = eng_spec.get("sha256", "")
+        if not act_path or not act_sha or not Path(act_path).is_file():
+            return
+        rgb_path = self._rgb_path
+        rgb_sha = (self._rgb_spec or {}).get("sha256", "") if rgb_path is not None else ""
+        if self._rgb_spec is not None and rgb_path is None:
+            return
+        rgb_meta = {}
+        if self._rgb_spec is not None:
+            onnx_meta = _read_onnx_metadata_props(rgb_path) if rgb_path is not None else {}
+            views = self._rgb_spec.get("views")
+            if all(k in onnx_meta for k in ("n_person", "n_hand", "n_ctx")):
+                n_p, n_h, n_c = int(onnx_meta["n_person"]), int(onnx_meta["n_hand"]), int(onnx_meta["n_ctx"])
+            elif isinstance(views, (list, tuple)) and len(views) >= 3:
+                n_p, n_h, n_c = int(views[0]), int(views[1]), int(views[2])
+            else:
+                # Match _RgbOnnxEngine defaults when both ONNX metadata and manifest views omit them.
+                n_p, n_h, n_c = 4, 4, 2
+            rgb_meta = {
+                "crop_hw": int(self._rgb_spec.get("crop_hw", 160)),
+                "n_person": n_p,
+                "n_hand": n_h,
+                "n_ctx": n_c,
+            }
+        try:
+            from plugins.trt_action_cache import _GLOBAL_TRT_ACTION_MGR
+            self._trt_mgr = _GLOBAL_TRT_ACTION_MGR
+            self._trt_key = (str(act_path), str(act_sha), str(rgb_path or ""), str(rgb_sha or ""))
+            self._trt_mgr.ensure_started(
+                action_onnx=Path(act_path),
+                action_sha=act_sha,
+                taxonomy_hash=manifest.get("taxonomy_sha256", schema_hash(self.labels)),
+                normalization=getattr(self.action_backend, "normalization", "fix"),
+                action_shape=tuple(manifest.get("input_shape", [1, 2, 100, 17, 3])),
+                rgb_onnx=rgb_path,
+                rgb_sha=rgb_sha or None,
+                rgb_meta=rgb_meta,
+                serialize_loads=self._serialize_trt_loads,
+                on_promoted=self._drop_idle_cpu_sessions,
+            )
+        except Exception as error:
+            log.debug("[official126] TensorRT promotion init skipped: %s", error)
+            self._trt_mgr = None
+            self._trt_key = None
+
+    def _drop_idle_cpu_sessions(self) -> None:
+        """Drop synchronized CPU ORT instance & cache references once TensorRT GPU is live."""
+        try:
+            with self._cpu_lock:
+                if not self._rgb_engine_injected:
+                    self._rgb_engine = None
+            if hasattr(self.action_backend, "release_cpu_engine"):
+                self.action_backend.release_cpu_engine()
+            if self._onnx_session_cache is not None and hasattr(self._onnx_session_cache, "drop"):
+                self._onnx_session_cache.drop()
+            _GLOBAL_RGB_CACHE.drop()
+        except Exception:
+            log.debug("[official126] drop_idle_cpu_sessions failed", exc_info=True)
+
+    @property
+    def is_gpu_accelerated(self) -> bool:
+        if self._trt_mgr is None or self._trt_key is None:
+            return False
+        return self._trt_mgr.get_engines_if_ready(self._trt_key) is not None
+
     @property
     def crop_hw(self) -> int:
-        if self._rgb_engine is not None:
-            return self._rgb_engine.crop_hw
+        with self._cpu_lock:
+            rgb_eng = self._rgb_engine
+        if rgb_eng is not None:
+            return rgb_eng.crop_hw
         if self._rgb_spec is not None:
             return int(self._rgb_spec.get("crop_hw", 160))
         return 0
 
     @property
     def has_rgb(self) -> bool:
-        return self._rgb_engine is not None or self._rgb_path is not None
+        with self._cpu_lock:
+            return self._rgb_engine is not None or self._rgb_path is not None
 
     def _ensure_rgb_engine(self) -> Optional[_RgbOnnxEngine]:
-        if self._rgb_engine is not None:
+        with self._cpu_lock:
+            if self._rgb_engine is not None:
+                return self._rgb_engine
+            if self._rgb_path is None:
+                return None
+            tax_hash = schema_hash(self.labels)
+            self._rgb_engine = _GLOBAL_RGB_CACHE.acquire(
+                self._rgb_path, self._rgb_spec["sha256"], tax_hash
+            )
             return self._rgb_engine
-        if self._rgb_path is None:
-            return None
-        tax_hash = schema_hash(self.labels)
-        self._rgb_engine = _GLOBAL_RGB_CACHE.acquire(
-            self._rgb_path, self._rgb_spec["sha256"], tax_hash
-        )
-        return self._rgb_engine
 
     def recognize_segment(self, records: list, *, trigger: str = "quiet_confirm") -> Optional[dict]:
         """Classify a buffered sequence of `[capture_t, mono_t, boxes, scores, kps, hw, rgb_patch]`."""
@@ -794,39 +1077,104 @@ class OfficialSegmentMultimodalBackend:
         if blob is None:
             return None
 
-        engine = self.action_backend._ensure_engine()
-        raw_body = engine.infer(blob)
-        if isinstance(raw_body, (list, tuple)):
-            raw_body = raw_body[0]
-        body_logits = np.asarray(raw_body, dtype=np.float32).reshape(-1)
-        if body_logits.size != 126 or not np.isfinite(body_logits).all():
-            raise ActionBackendError("expected finite 126-class skeleton logits")
-        body_probs = _softmax_1d(body_logits)
-
+        trt_bundle = (
+            self._trt_mgr.acquire_engines(self._trt_key)
+            if (self._trt_mgr is not None and self._trt_key is not None)
+            else None
+        )
+        if trt_bundle is None and self._trt_mgr is not None and self._trt_key is not None:
+            self._trt_mgr.maybe_retry_if_due(self._trt_key)
+        eng_kind = ((getattr(self.action_backend, "manifest", {}) or {}).get("engine") or {}).get("kind", "onnx_cpu")
+        action_runtime = "tensorrt_gpu" if eng_kind != "onnx_cpu" else "onnx_cpu"
+        body_logits = None
         used_rgb = False
-        final_probs = body_probs
-        rgb_engine = None if trigger in ("contended_safety_ske", "live_segment_ske") else self._ensure_rgb_engine()
-        if rgb_engine is not None and patched_list:
-            rgb_tensor = build_rgb_tensor_from_patches(
-                patched_list,
-                rgb_engine.n_person,
-                rgb_engine.n_hand,
-                rgb_engine.n_ctx,
-                rgb_engine.crop_hw,
+        rgb_runtime = "none"
+        try:
+            trt_pair = (
+                (trt_bundle.action_adapter, trt_bundle.rgb_adapter)
+                if trt_bundle is not None
+                else None
             )
-            if rgb_tensor is not None:
-                rgb_logits = rgb_engine.infer_logits(rgb_tensor)
-                rgb_probs = _softmax_1d(rgb_logits)
-                span_s = float(times[-1] - times[0]) if len(times) > 1 else 0.0
-                obs_fps = (len(times) - 1) / span_s if span_s > 1e-3 else 12.0
-                if self.router_cfg is not None and "theta" in self.router_cfg:
-                    final_probs = fuse_calibrated_router(
-                        body_probs, rgb_probs, self.router_cfg, observation_fps=obs_fps
-                    )
+            if trt_pair is not None:
+                try:
+                    raw_body = trt_pair[0].infer(blob)
+                    if isinstance(raw_body, (list, tuple)):
+                        raw_body = raw_body[0]
+                    cand = np.asarray(raw_body, dtype=np.float32).reshape(-1)
+                    if cand.size != 126 or not np.isfinite(cand).all():
+                        raise ActionBackendError("TensorRT action returned non-finite or malformed logits")
+                    body_logits = cand
+                    action_runtime = "tensorrt_gpu"
+                except Exception as error:
+                    log.warning("[official126] TensorRT action infer failed; falling back to CPU ORT: %s", error)
+                    self._trt_mgr.mark_failed(self._trt_key, gen=trt_bundle.gen)
+                    trt_pair = None
+                    body_logits = None
+            if body_logits is None:
+                engine = self.action_backend._ensure_engine(self._onnx_session_cache)
+                action_runtime = (
+                    "tensorrt_gpu"
+                    if (eng_kind != "onnx_cpu" or type(engine).__name__ == "TensorRTEngine")
+                    else "onnx_cpu"
+                )
+                raw_body = engine.infer(blob)
+                if isinstance(raw_body, (list, tuple)):
+                    raw_body = raw_body[0]
+                body_logits = np.asarray(raw_body, dtype=np.float32).reshape(-1)
+                if body_logits.size != 126 or not np.isfinite(body_logits).all():
+                    raise ActionBackendError("expected finite 126-class skeleton logits")
+            body_probs = _softmax_1d(body_logits)
+
+            final_probs = body_probs
+            rgb_engine = None
+            if trigger not in ("contended_safety_ske", "live_segment_ske"):
+                if trt_pair is not None and trt_pair[1] is not None:
+                    rgb_engine = trt_pair[1]
                 else:
-                    final_probs = (0.75 * body_probs + 0.25 * rgb_probs).astype(np.float32)
-                    final_probs /= final_probs.sum()
-                used_rgb = True
+                    rgb_engine = self._ensure_rgb_engine()
+            if rgb_engine is not None and patched_list:
+                rgb_logits = None
+                is_trt_rgb = (trt_pair is not None and rgb_engine is trt_pair[1])
+                run_cpu_rgb = not is_trt_rgb
+                if is_trt_rgb:
+                    try:
+                        rgb_tensor = build_rgb_tensor_from_patches(
+                            patched_list, rgb_engine.n_person, rgb_engine.n_hand, rgb_engine.n_ctx, rgb_engine.crop_hw
+                        )
+                        if rgb_tensor is not None:
+                            cand_r = np.asarray(rgb_engine.infer_logits(rgb_tensor), dtype=np.float32).reshape(-1)
+                            if cand_r.size != 126 or not np.isfinite(cand_r).all():
+                                raise ActionBackendError("TensorRT RGB returned non-finite or malformed logits")
+                            rgb_logits = cand_r
+                            rgb_runtime = "tensorrt_gpu"
+                    except Exception as error:
+                        log.warning("[official126] TensorRT RGB infer failed; falling back to CPU ORT: %s", error)
+                        self._trt_mgr.mark_failed(self._trt_key, gen=trt_bundle.gen)
+                        rgb_engine = self._ensure_rgb_engine()
+                        rgb_logits = None
+                        run_cpu_rgb = True
+                if run_cpu_rgb and rgb_logits is None and rgb_engine is not None:
+                    rgb_tensor = build_rgb_tensor_from_patches(
+                        patched_list, rgb_engine.n_person, rgb_engine.n_hand, rgb_engine.n_ctx, rgb_engine.crop_hw
+                    )
+                    if rgb_tensor is not None:
+                        rgb_logits = rgb_engine.infer_logits(rgb_tensor)
+                        rgb_runtime = "onnx_cpu"
+                if rgb_logits is not None:
+                    rgb_probs = _softmax_1d(rgb_logits)
+                    span_s = float(times[-1] - times[0]) if len(times) > 1 else 0.0
+                    obs_fps = (len(times) - 1) / span_s if span_s > 1e-3 else 12.0
+                    if self.router_cfg is not None and "theta" in self.router_cfg:
+                        final_probs = fuse_calibrated_router(
+                            body_probs, rgb_probs, self.router_cfg, observation_fps=obs_fps
+                        )
+                    else:
+                        final_probs = (0.75 * body_probs + 0.25 * rgb_probs).astype(np.float32)
+                        final_probs /= final_probs.sum()
+                    used_rgb = True
+        finally:
+            if trt_bundle is not None:
+                trt_bundle.release()
 
         best_idx = int(final_probs.argmax())
         best_score = float(final_probs[best_idx])
@@ -863,6 +1211,8 @@ class OfficialSegmentMultimodalBackend:
             "image_wh": snap_wh,
             "evidence": {
                 "backend": "official126_segment",
+                "action_runtime": action_runtime,
+                "rgb_runtime": rgb_runtime,
                 "trigger": trigger,
                 "observations": len(times),
                 "rgb_used": used_rgb,
