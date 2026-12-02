@@ -6,6 +6,7 @@
 // Missing or empty lora/ dir keeps the exact base behavior.
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cstdint>
 #include <cstring>
 #include <dirent.h>
@@ -110,12 +111,26 @@ int main(int argc, char **argv) {
     std::string line;
     while (std::getline(std::cin, line)) {
         try {
+            Deadline deadline{Clock::now()};
             auto q = Json::parse(line);
             setenv("ASR_RESET_RNG", q.value("reset_rng", true) ? "1" : "0", 1);
             auto x = Wave(q.at("audio"));
-            const auto original_samples = x.size();
-            const int tail = q.value("tail_samples", 4800);
-            x.resize(original_samples + tail, 0.0f); // Exactly one 300ms tail.
+            const size_t original_samples = x.size();
+            constexpr size_t kMaxAudioSamples = 16000ULL * 600ULL; // 10 min cap
+            constexpr size_t kMaxTailSamples = 16000ULL * 10ULL;   // 10 s cap
+            int64_t tail_raw = 4800;
+            if (q.contains("tail_samples")) {
+                if (!q.at("tail_samples").is_number_integer())
+                    throw std::runtime_error("invalid_tail_samples");
+                tail_raw = q.at("tail_samples").get<int64_t>();
+            }
+            if (tail_raw < 0 || static_cast<uint64_t>(tail_raw) > kMaxTailSamples)
+                throw std::runtime_error("tail_samples_out_of_range");
+            const size_t tail = static_cast<size_t>(tail_raw);
+            if (original_samples > kMaxAudioSamples ||
+                original_samples + tail > static_cast<size_t>(INT_MAX))
+                throw std::runtime_error("audio_too_long");
+            x.resize(original_samples + tail, 0.0f); // Exactly one 300ms tail by default.
 
             std::string det;
             if (!q.contains("decode_language") || q.value("run_lid", false)) {
@@ -126,44 +141,45 @@ int main(int argc, char **argv) {
                     throw std::runtime_error("mel_failed");
                 std::vector<float> probs(max_lang, 0.0f);
                 const int lang_id = whisper_lang_auto_detect(ctx, 0, 2, probs.data());
-                det = lang_id >= 0 ? whisper_lang_str(lang_id) : "";
-
-                std::vector<std::string> allowed = kDefaultLangs;
-                if (q.contains("restrict_langs") && q.at("restrict_langs").is_array()) {
-                    allowed.clear();
-                    for (const auto &item : q.at("restrict_langs")) {
-                        allowed.push_back(item.get<std::string>());
-                    }
-                }
-                if (!allowed.empty()) {
-                    const float en_scale = q.value("en_scale", 0.50f);
-                    const float en_min_p2 = q.value("en_min_p2", 0.22f);
-                    float p_en = -1.0f;
-                    float best_non_en_p = -1.0f;
-                    std::string best_non_en_l;
-                    float best_p = -1.0f;
-                    std::string best_l;
-                    for (const auto &cand : allowed) {
-                        int cid = whisper_lang_id(cand.c_str());
-                        if (cid >= 0 && cid < max_lang) {
-                            float pr = probs[cid];
-                            if (pr > best_p) {
-                                best_p = pr;
-                                best_l = cand;
-                            }
-                            if (cand == "en") {
-                                p_en = pr;
-                            } else if (pr > best_non_en_p) {
-                                best_non_en_p = pr;
-                                best_non_en_l = cand;
-                            }
+                if (lang_id >= 0) {
+                    det = whisper_lang_str(lang_id);
+                    std::vector<std::string> allowed = kDefaultLangs;
+                    if (q.contains("restrict_langs") && q.at("restrict_langs").is_array()) {
+                        allowed.clear();
+                        for (const auto &item : q.at("restrict_langs")) {
+                            allowed.push_back(item.get<std::string>());
                         }
                     }
-                    if (!best_l.empty()) {
-                        det = best_l;
-                        if (det == "en" && en_scale < 1.0f && !best_non_en_l.empty() &&
-                            best_non_en_p >= en_min_p2 && best_non_en_p > p_en * en_scale) {
-                            det = best_non_en_l;
+                    if (!allowed.empty()) {
+                        const float en_scale = q.value("en_scale", 0.50f);
+                        const float en_min_p2 = q.value("en_min_p2", 0.22f);
+                        float p_en = 0.0f;
+                        float best_non_en_p = 0.0f;
+                        std::string best_non_en_l;
+                        float best_p = 0.0f;
+                        std::string best_l;
+                        for (const auto &cand : allowed) {
+                            int cid = whisper_lang_id(cand.c_str());
+                            if (cid >= 0 && cid < max_lang) {
+                                float pr = probs[cid];
+                                if (pr > best_p) {
+                                    best_p = pr;
+                                    best_l = cand;
+                                }
+                                if (cand == "en") {
+                                    p_en = pr;
+                                } else if (pr > best_non_en_p) {
+                                    best_non_en_p = pr;
+                                    best_non_en_l = cand;
+                                }
+                            }
+                        }
+                        if (!best_l.empty()) {
+                            det = best_l;
+                            if (det == "en" && en_scale < 1.0f && !best_non_en_l.empty() &&
+                                best_non_en_p >= en_min_p2 && best_non_en_p > p_en * en_scale) {
+                                det = best_non_en_l;
+                            }
                         }
                     }
                 }
@@ -192,7 +208,6 @@ int main(int argc, char **argv) {
                 p.temperature_inc = q.value("th_temperature_inc", 0.0f);
             }
             p.greedy.best_of = 1;
-            Deadline deadline{Clock::now()};
             p.abort_callback = Abort;
             p.abort_callback_user_data = &deadline;
             int code = whisper_full(ctx, p, x.data(), static_cast<int>(x.size()));

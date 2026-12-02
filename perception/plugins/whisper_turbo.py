@@ -103,8 +103,9 @@ def _needs_subchunk_retry(reply: dict, detected: str, dur_s: float) -> Tuple[boo
     ):
         return True, 12.0
 
-    # Cross-language severe under-coverage collapse (e.g., 12 tokens across 25 s speech)
-    if toks > 0 and tok_rate < 1.8:
+    # Cross-language severe under-coverage collapse (e.g., 12 tokens across 25 s speech).
+    # Trigger strictly above the 15 s sub-chunk limit so retries always split into >=2 chunks.
+    if dur_s > 15.0 and toks > 0 and tok_rate < 1.8:
         return True, 15.0
 
     return False, 0.0
@@ -202,7 +203,11 @@ class WhisperTurboAdapter:
             except json.JSONDecodeError:
                 log.warning("[asr] whisper-turbo ignored non-JSON worker line: %r", line[:200])
 
-    def _call_worker(self, pcm: bytes, extra: Optional[dict] = None) -> dict:
+    def _call_worker(
+        self, pcm: bytes, extra: Optional[dict] = None, timeout: float = CALL_TIMEOUT_S
+    ) -> dict:
+        if timeout <= 0:
+            raise TimeoutError("whisper-turbo packet deadline exhausted")
         handle, path = tempfile.mkstemp(prefix="whisper-turbo-", suffix=".wav")
         os.close(handle)
         try:
@@ -214,9 +219,15 @@ class WhisperTurboAdapter:
             payload = {"audio": path}
             if extra:
                 payload.update(extra)
-            self._process.stdin.write(json.dumps(payload) + "\n")
-            self._process.stdin.flush()
-            reply = self._read(CALL_TIMEOUT_S)
+            try:
+                self._process.stdin.write(json.dumps(payload) + "\n")
+                self._process.stdin.flush()
+                reply = self._read(timeout)
+            except (TimeoutError, OSError, RuntimeError):
+                # Reap a timed-out or broken worker so a late buffered reply
+                # can never bleed into the next caller's request.
+                self.close()
+                raise
         finally:
             try:
                 os.unlink(path)
@@ -242,8 +253,10 @@ class WhisperTurboAdapter:
             req_extra["adapter_language"] = lang_arg
 
         with self._lock:
+            packet_deadline = time.monotonic() + CALL_TIMEOUT_S
             self._start()
-            reply = self._call_worker(pcm, req_extra if req_extra else None)
+            remaining = packet_deadline - time.monotonic()
+            reply = self._call_worker(pcm, req_extra if req_extra else None, timeout=remaining)
             detected = str(reply.get("predicted_language") or reply.get("base_lid") or "").strip().lower()
             if detected not in LANGUAGES:
                 detected = lang_arg if lang_arg in LANGUAGES else ""
@@ -255,22 +268,38 @@ class WhisperTurboAdapter:
                 if len(chunks) > 1:
                     t_inc = 0.0 if detected == "th" else 0.2
                     parts = []
+                    retry_ok = True
                     for ch_pcm in chunks:
                         if not ch_pcm:
                             continue
-                        sub_reply = self._call_worker(
-                            ch_pcm,
-                            {
-                                "adapter_language": detected,
-                                "decode_language": detected,
-                                "temperature_inc": t_inc,
-                            },
-                        )
+                        remaining = packet_deadline - time.monotonic()
+                        if remaining <= 1.0:
+                            log.warning("[asr] whisper-turbo retry budget exhausted; keeping first pass")
+                            retry_ok = False
+                            break
+                        try:
+                            self._start()
+                            sub_reply = self._call_worker(
+                                ch_pcm,
+                                {
+                                    "adapter_language": detected,
+                                    "decode_language": detected,
+                                    "temperature_inc": t_inc,
+                                },
+                                timeout=remaining,
+                            )
+                        except Exception as exc:
+                            log.warning("[asr] whisper-turbo sub-chunk retry failed (%s); keeping first pass", exc)
+                            retry_ok = False
+                            break
                         part = str(sub_reply.get("raw_text") or "").strip()
                         if part:
                             parts.append(part)
-                    joiner = " " if detected in SPACE_LANGUAGES else ""
-                    text = joiner.join(parts).strip()
+                    if retry_ok and parts:
+                        joiner = " " if detected in SPACE_LANGUAGES else ""
+                        retry_text = joiner.join(parts).strip()
+                        if retry_text:
+                            text = retry_text
 
         self.last_language = detected or None
         self.last_language_probability = None

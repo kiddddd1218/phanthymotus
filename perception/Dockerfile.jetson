@@ -691,7 +691,7 @@ ENV LD_LIBRARY_PATH="/opt/asr-language-id/lib:${LD_LIBRARY_PATH}"
 ARG TURBO_Q5=1
 ARG TURBO_RELEASE_BASE=http://172.28.4.81:34567/wangxinghong/asr/releases
 ARG TURBO_RELEASE_REVISION=v6-lid8-en50-adaptive-20261202
-ARG TURBO_MANIFEST_SHA256=0e570b4848bc3b60d9dd0dcb056bdb38739bb4a6dafc27bd70c83f61e7f3758b
+ARG TURBO_MANIFEST_SHA256=2dc92e831df3712bcdbfbdcff854702023b1e78aadeda6ce90418b32ab94f39e
 COPY perception/utils/install_whisper_turbo.py /tmp/install_whisper_turbo.py
 COPY perception/native/whisper_turbo_worker.cc /work/native/whisper_turbo_worker.cc
 RUN if [ "${TURBO_Q5}" = "1" ]; then \

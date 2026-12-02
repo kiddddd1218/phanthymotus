@@ -202,3 +202,114 @@ def test_clean_long_packet_does_not_rechunk(tmp_path, monkeypatch):
     assert len(reqs) == 1
     assert text == "clean german sentence"
     assert tags == {"lang": "de"}
+
+
+def test_timeout_reaps_worker_and_next_call_gets_fresh_reply(tmp_path, monkeypatch):
+    import pytest
+    import plugins.whisper_turbo as wt
+
+    state_file = tmp_path / "boot_count.txt"
+    worker = tmp_path / "worker"
+    worker.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys, time\n"
+        f"state = {str(state_file)!r}\n"
+        "try:\n"
+        "    n = int(open(state).read()) + 1\n"
+        "except FileNotFoundError:\n"
+        "    n = 1\n"
+        "open(state, 'w').write(str(n))\n"
+        "print(json.dumps({'ready': True, 'gpu': True, 'load_s': 0.01}), flush=True)\n"
+        "for line in sys.stdin:\n"
+        "    if n == 1:\n"
+        "        time.sleep(0.5)\n"
+        "        print(json.dumps({'raw_text': 'stale first', 'predicted_language': 'en'}), flush=True)\n"
+        "    else:\n"
+        "        print(json.dumps({'raw_text': 'fresh second', 'predicted_language': 'en'}), flush=True)\n"
+    )
+    worker.chmod(0o755)
+    (tmp_path / "model.bin").write_bytes(b"model")
+    monkeypatch.setenv("WHISPER_TURBO_WORKER", str(worker))
+    monkeypatch.setattr(wt, "CALL_TIMEOUT_S", 0.15)
+    adapter = WhisperTurboAdapter(str(tmp_path), "gpu", 2)
+    try:
+        with pytest.raises(TimeoutError):
+            adapter.transcribe_rich(_wav_bytes(), "auto")
+        text, tags = adapter.transcribe_rich(_wav_bytes(), "auto")
+    finally:
+        adapter.close()
+    assert text == "fresh second"
+    assert tags == {"lang": "en"}
+    assert int(state_file.read_text()) == 2
+
+
+def test_retry_all_empty_keeps_first_pass_text(tmp_path, monkeypatch):
+    worker = tmp_path / "worker"
+    log_path = tmp_path / "reqs.jsonl"
+    replies = [
+        {
+            "raw_text": "usable first pass",
+            "predicted_language": "es",
+            "base_lid": "es",
+            "segments": [{"t0": 0, "t1": 2400, "n_tokens": 12}],
+        },
+        {"raw_text": "", "predicted_language": "es"},
+        {"raw_text": "   ", "predicted_language": "es"},
+    ]
+    _scripted_worker(worker, log_path, replies)
+    (tmp_path / "model.bin").write_bytes(b"model")
+    monkeypatch.setenv("WHISPER_TURBO_WORKER", str(worker))
+    adapter = WhisperTurboAdapter(str(tmp_path), "gpu", 2)
+    try:
+        text, tags = adapter.transcribe_rich(_speech_with_valley_wav(24.0, 12.0), "auto")
+    finally:
+        adapter.close()
+    assert text == "usable first pass"
+    assert tags == {"lang": "es"}
+
+
+def test_retry_subchunk_error_keeps_first_pass_text(tmp_path, monkeypatch):
+    worker = tmp_path / "worker"
+    log_path = tmp_path / "reqs.jsonl"
+    replies = [
+        {
+            "raw_text": "usable first pass",
+            "predicted_language": "es",
+            "base_lid": "es",
+            "segments": [{"t0": 0, "t1": 2400, "n_tokens": 12}],
+        },
+        {"raw_text": "chunk one", "predicted_language": "es"},
+        {"error": "whisper_full_failed", "raw_text": "", "predicted_language": None},
+    ]
+    _scripted_worker(worker, log_path, replies)
+    (tmp_path / "model.bin").write_bytes(b"model")
+    monkeypatch.setenv("WHISPER_TURBO_WORKER", str(worker))
+    adapter = WhisperTurboAdapter(str(tmp_path), "gpu", 2)
+    try:
+        text, tags = adapter.transcribe_rich(_speech_with_valley_wav(24.0, 12.0), "auto")
+    finally:
+        adapter.close()
+    assert text == "usable first pass"
+    assert tags == {"lang": "es"}
+
+
+def test_collapse_boundary_14s_no_retry_and_16s_retries():
+    from plugins.whisper_turbo import _needs_subchunk_retry
+
+    low_reply = {"segments": [{"t0": 0, "t1": 1400, "n_tokens": 10}]}
+    assert _needs_subchunk_retry(low_reply, "es", 14.0) == (False, 0.0)
+    assert _needs_subchunk_retry(low_reply, "es", 15.0) == (False, 0.0)
+    assert _needs_subchunk_retry(low_reply, "es", 16.0) == (True, 15.0)
+    th_overflow = {"segments": [{"t0": 0, "t1": 1300, "n_tokens": 260}]}
+    assert _needs_subchunk_retry(th_overflow, "th", 12.0) == (False, 0.0)
+    assert _needs_subchunk_retry(th_overflow, "th", 12.5) == (True, 12.0)
+
+
+def test_is_direct_url_rfc1918_exact():
+    from utils.install_whisper_turbo import _is_direct_url
+
+    assert _is_direct_url("http://172.28.4.81:34567/wangxinghong/asr/releases/release.json") is True
+    assert _is_direct_url("http://10.0.0.5/file") is True
+    assert _is_direct_url("http://127.0.0.1:8000/file") is True
+    assert _is_direct_url("http://172.32.0.1/public") is False
+    assert _is_direct_url("https://developer.download.nvidia.com/compute/cuda/a.deb") is False

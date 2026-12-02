@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import subprocess
 import sys
@@ -79,9 +80,17 @@ def make_symlinks(lib_dir: Path) -> None:
             path.symlink_to(real.name)
 
 
-def _is_direct_host(base_url: str) -> bool:
-    host = (urllib.parse.urlparse(base_url).hostname or "").strip()
-    return host.startswith(("10.", "172.", "192.168.", "127.")) or host == "localhost"
+def _is_direct_url(url: str) -> bool:
+    host = (urllib.parse.urlparse(url).hostname or "").strip().lower()
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".local"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_private or ip.is_loopback or ip.is_link_local
+    except ValueError:
+        return False
 
 
 def main() -> int:
@@ -94,15 +103,15 @@ def main() -> int:
     parser.add_argument("--model", default="/opt/asr-models/turbo/model.bin")
     args = parser.parse_args()
 
-    direct = _is_direct_host(args.base_url)
     base = args.base_url.rstrip("/") + "/" + urllib.parse.quote(args.revision)
-    print(f"[whisper-turbo] release base {base} (direct={direct})", flush=True)
+    manifest_url = base + "/release.json"
+    print(f"[whisper-turbo] release base {base} (direct={_is_direct_url(manifest_url)})", flush=True)
     manifest_path = Path("/tmp/whisper-turbo-release.json")
     fetch(
-        base + "/release.json",
+        manifest_url,
         manifest_path,
         sha256=args.manifest_sha256 or None,
-        direct=direct,
+        direct=_is_direct_url(manifest_url),
     )
     manifest = json.loads(manifest_path.read_text())
     files = {item["path"]: item for item in manifest["files"]}
@@ -125,8 +134,8 @@ def main() -> int:
         else:
             target = Path(args.model)
         print(f"[whisper-turbo] {relative} -> {target}", flush=True)
-        fetch(base + "/" + urllib.parse.quote(relative), target,
-              item["size"], item["sha256"], direct=direct)
+        file_url = base + "/" + urllib.parse.quote(relative)
+        fetch(file_url, target, item["size"], item["sha256"], direct=_is_direct_url(file_url))
         if relative.startswith(f"jp{args.jp}/bin/"):
             target.chmod(0o755)
     make_symlinks(destination / "lib")
@@ -135,7 +144,8 @@ def main() -> int:
     packages = manifest.get("cuda_runtime_packages", {}).get(f"jp{args.jp}", [])
     for package in packages:
         archive = Path("/tmp/whisper-cuda-runtime") / package["filename"]
-        fetch(package["url"], archive, package["size"], package["sha256"], direct=False)
+        pkg_url = package["url"]
+        fetch(pkg_url, archive, package["size"], package["sha256"], direct=_is_direct_url(pkg_url))
         subprocess.run(["dpkg-deb", "-x", str(archive),
                         str(destination / "cuda-runtime")], check=True)
         archive.unlink()
