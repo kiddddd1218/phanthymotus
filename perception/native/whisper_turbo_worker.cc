@@ -1,25 +1,31 @@
 // Persistent CUDA Whisper context; automatic language per independent PCM16 packet.
 // Optional per-language LoRA adapters: <model_dir>/lora/<lang>.wslr (e.g. ja.wslr,
 // th.wslr, ru.wslr) are loaded at startup; each packet runs a base encoder pass for
-// language ID, then decodes with the adapter whose language matches the detection.
+// 8-language restricted language ID (with conservative English-prior calibration),
+// then decodes with the adapter whose language matches the detection.
 // Missing or empty lora/ dir keeps the exact base behavior.
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <dirent.h>
 #include <fstream>
 #include <iostream>
 #include <map>
 #include <stdexcept>
 #include <string>
-#include <vector>
 #include <sys/resource.h>
 #include <unistd.h>
-#include <dirent.h>
+#include <vector>
 #include "whisper.h"
 #include "json.hpp"
 
 using Json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
+
+static const std::vector<std::string> kDefaultLangs = {
+    "zh", "en", "ja", "th", "fr", "de", "es", "ru"
+};
 
 std::vector<float> Wave(const std::string &path) {
     std::ifstream f(path, std::ios::binary);
@@ -89,57 +95,132 @@ int main(int argc, char **argv) {
     if (!ctx) return 3;
     auto adapters = LoadAdapters(ctx, argv[1]);
     whisper_lora_set(ctx, -1);
+    const int max_lang = whisper_lang_max_id() + 1;
     std::cout << Json({{"ready", true}, {"worker_pid", getpid()},
         {"load_s", std::chrono::duration<double>(Clock::now() - started).count()},
         {"language", "auto"}, {"threads", 2}, {"tail_samples", 4800},
         {"no_context", true}, {"translate", false}, {"temperature", 0},
-        {"temperature_inc", 0.2},
+        {"temperature_inc", 0.2}, {"th_temperature_inc", 0.0},
+        {"en_scale", 0.50}, {"en_min_p2", 0.22},
+        {"restrict_langs", kDefaultLangs},
         {"sampling", "greedy"}, {"best_of", 1}, {"no_timestamps", false},
         {"lora_adapters", adapters.size()},
         {"gpu", true}, {"timeout_s", 120}}).dump() << std::endl;
+
     std::string line;
     while (std::getline(std::cin, line)) {
         try {
             auto q = Json::parse(line);
+            setenv("ASR_RESET_RNG", q.value("reset_rng", true) ? "1" : "0", 1);
             auto x = Wave(q.at("audio"));
             const auto original_samples = x.size();
-            x.resize(original_samples + 4800, 0.0f); // Exactly one 300ms tail.
-            // Language detection runs the base encoder internally. whisper_full
-            // re-encodes with the selected adapter for transcription.
-            whisper_lora_set(ctx, -1);
-            if (whisper_pcm_to_mel(ctx, x.data(), static_cast<int>(x.size()), 4) != 0)
-                throw std::runtime_error("mel_failed");
-            const int lang_id = whisper_lang_auto_detect(ctx, 0, 0, nullptr);
-            const std::string det = lang_id >= 0 ? whisper_lang_str(lang_id) : "";
+            const int tail = q.value("tail_samples", 4800);
+            x.resize(original_samples + tail, 0.0f); // Exactly one 300ms tail.
+
+            std::string det;
+            if (!q.contains("decode_language") || q.value("run_lid", false)) {
+                // Base encoder pass for language ID; whisper_full re-encodes with
+                // the selected adapter for transcription.
+                whisper_lora_set(ctx, -1);
+                if (whisper_pcm_to_mel(ctx, x.data(), static_cast<int>(x.size()), 4) != 0)
+                    throw std::runtime_error("mel_failed");
+                std::vector<float> probs(max_lang, 0.0f);
+                const int lang_id = whisper_lang_auto_detect(ctx, 0, 2, probs.data());
+                det = lang_id >= 0 ? whisper_lang_str(lang_id) : "";
+
+                std::vector<std::string> allowed = kDefaultLangs;
+                if (q.contains("restrict_langs") && q.at("restrict_langs").is_array()) {
+                    allowed.clear();
+                    for (const auto &item : q.at("restrict_langs")) {
+                        allowed.push_back(item.get<std::string>());
+                    }
+                }
+                if (!allowed.empty()) {
+                    const float en_scale = q.value("en_scale", 0.50f);
+                    const float en_min_p2 = q.value("en_min_p2", 0.22f);
+                    float p_en = -1.0f;
+                    float best_non_en_p = -1.0f;
+                    std::string best_non_en_l;
+                    float best_p = -1.0f;
+                    std::string best_l;
+                    for (const auto &cand : allowed) {
+                        int cid = whisper_lang_id(cand.c_str());
+                        if (cid >= 0 && cid < max_lang) {
+                            float pr = probs[cid];
+                            if (pr > best_p) {
+                                best_p = pr;
+                                best_l = cand;
+                            }
+                            if (cand == "en") {
+                                p_en = pr;
+                            } else if (pr > best_non_en_p) {
+                                best_non_en_p = pr;
+                                best_non_en_l = cand;
+                            }
+                        }
+                    }
+                    if (!best_l.empty()) {
+                        det = best_l;
+                        if (det == "en" && en_scale < 1.0f && !best_non_en_l.empty() &&
+                            best_non_en_p >= en_min_p2 && best_non_en_p > p_en * en_scale) {
+                            det = best_non_en_l;
+                        }
+                    }
+                }
+            }
+
+            const std::string adapter_lang = q.value("adapter_language", det);
+            const std::string decode_lang = q.value("decode_language", det.empty() ? "auto" : det);
             int adapter = -1;
-            auto it = adapters.find(det);
+            auto it = adapters.find(adapter_lang);
             if (it != adapters.end()) adapter = it->second;
             whisper_lora_set(ctx, adapter);
+
             auto p = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
-            p.n_threads = 2; p.translate = false; p.no_context = true;
-            p.language = det.empty() ? "auto" : det.c_str();
-            p.print_realtime = false; p.print_progress = false;
-            p.print_timestamps = false; p.print_special = false;
-            p.no_timestamps = false; p.temperature = 0; p.temperature_inc = 0.2;
+            p.n_threads = 2;
+            p.translate = false;
+            p.no_context = q.value("no_context", true);
+            p.language = decode_lang.c_str();
+            p.print_realtime = false;
+            p.print_progress = false;
+            p.print_timestamps = false;
+            p.print_special = false;
+            p.no_timestamps = q.value("no_timestamps", false);
+            p.temperature = q.value("temperature", 0.0f);
+            p.temperature_inc = q.value("temperature_inc", 0.2f);
+            if (!q.contains("temperature_inc") && decode_lang == "th") {
+                p.temperature_inc = q.value("th_temperature_inc", 0.0f);
+            }
             p.greedy.best_of = 1;
             Deadline deadline{Clock::now()};
-            p.abort_callback = Abort; p.abort_callback_user_data = &deadline;
+            p.abort_callback = Abort;
+            p.abort_callback_user_data = &deadline;
             int code = whisper_full(ctx, p, x.data(), static_cast<int>(x.size()));
             const double decode_s = std::chrono::duration<double>(Clock::now() - deadline.started).count();
             struct rusage usage{}; getrusage(RUSAGE_SELF, &usage);
             Json out{{"worker_pid", getpid()}, {"decode_s", decode_s},
                 {"hwm_mib", usage.ru_maxrss / 1024.0}, {"input_samples", original_samples},
-                {"padded_samples", x.size()}, {"tail_samples", 4800}, {"return_code", code},
-                {"timeout", deadline.expired}, {"lora", adapter >= 0 ? det : ""},
-                {"lid_s", det}};
+                {"padded_samples", x.size()}, {"tail_samples", tail}, {"return_code", code},
+                {"timeout", deadline.expired}, {"lora", adapter >= 0 ? adapter_lang : ""},
+                {"base_lid", det}, {"decode_language", decode_lang}, {"lid_s", det}};
             if (code) {
                 out["error"] = deadline.expired ? "packet_timeout" : "whisper_full_failed";
-                out["raw_text"] = ""; out["predicted_language"] = nullptr;
+                out["raw_text"] = "";
+                out["predicted_language"] = nullptr;
             } else {
                 std::string text;
-                for (int i = 0; i < whisper_full_n_segments(ctx); ++i)
-                    text += whisper_full_get_segment_text(ctx, i);
+                Json segs = Json::array();
+                for (int i = 0; i < whisper_full_n_segments(ctx); ++i) {
+                    std::string st = whisper_full_get_segment_text(ctx, i);
+                    text += st;
+                    segs.push_back({
+                        {"t0", whisper_full_get_segment_t0(ctx, i)},
+                        {"t1", whisper_full_get_segment_t1(ctx, i)},
+                        {"n_tokens", whisper_full_n_tokens(ctx, i)}
+                    });
+                }
                 const int final_lang = whisper_full_lang_id(ctx);
+                out["segments"] = segs;
                 out["raw_text"] = text;
                 out["predicted_language_id"] = final_lang;
                 out["predicted_language"] = final_lang >= 0 ? whisper_lang_str(final_lang) : "unknown";

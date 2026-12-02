@@ -1,17 +1,15 @@
 #!/usr/bin/env python3
-"""Install the pinned Whisper Turbo Q5 release (worker, libs, GGML model).
+"""Install the pinned Whisper Turbo Q5 release (worker, libs, headers, GGML model).
 
-The release is a ModelScope model repo containing a release.json manifest with
-per-file sizes and sha256. Only the files for the requested JetPack line and the
-Q5 model are downloaded; runtime symlinks are created from the versioned SO
-names because Git releases do not carry reliable symlinks.
+The release contains a release.json manifest with per-file sizes and sha256.
+Only the files for the requested JetPack line, shared headers, LoRAs, and Q5
+model are downloaded; runtime symlinks are created from the versioned SO names.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
-import os
 import subprocess
 import sys
 import time
@@ -23,8 +21,16 @@ DEFAULT_BASE = ("https://www.modelscope.cn/models/"
                 "Flame4pd/asr-whisper-large-v3-turbo-q5-v1/resolve")
 
 
+def _open_url(url: str, direct: bool = False):
+    request = urllib.request.Request(url, headers={"User-Agent": "phanthymotus-asr-installer"})
+    if direct:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        return opener.open(request, timeout=120)
+    return urllib.request.urlopen(request, timeout=120)
+
+
 def fetch(url: str, destination: Path, size: int | None = None,
-          sha256: str | None = None, retries: int = 4) -> None:
+          sha256: str | None = None, retries: int = 4, direct: bool = False) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     if size is not None and sha256 and destination.is_file() and destination.stat().st_size == size:
         digest = hashlib.sha256()
@@ -39,8 +45,7 @@ def fetch(url: str, destination: Path, size: int | None = None,
         try:
             digest = hashlib.sha256()
             written = 0
-            request = urllib.request.Request(url, headers={"User-Agent": "phanthymotus-asr-installer"})
-            with urllib.request.urlopen(request, timeout=120) as response, temporary.open("wb") as output:
+            with _open_url(url, direct=direct) as response, temporary.open("wb") as output:
                 while True:
                     block = response.read(1 << 20)
                     if not block:
@@ -74,24 +79,37 @@ def make_symlinks(lib_dir: Path) -> None:
             path.symlink_to(real.name)
 
 
+def _is_direct_host(base_url: str) -> bool:
+    host = (urllib.parse.urlparse(base_url).hostname or "").strip()
+    return host.startswith(("10.", "172.", "192.168.", "127.")) or host == "localhost"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--base-url", default=DEFAULT_BASE)
     parser.add_argument("--revision", required=True)
+    parser.add_argument("--manifest-sha256", default="")
     parser.add_argument("--jp", required=True, choices=["61", "511"])
     parser.add_argument("--destination", default="/opt/whisper-turbo")
     parser.add_argument("--model", default="/opt/asr-models/turbo/model.bin")
     args = parser.parse_args()
 
+    direct = _is_direct_host(args.base_url)
     base = args.base_url.rstrip("/") + "/" + urllib.parse.quote(args.revision)
-    print(f"[whisper-turbo] release base {base}", flush=True)
+    print(f"[whisper-turbo] release base {base} (direct={direct})", flush=True)
     manifest_path = Path("/tmp/whisper-turbo-release.json")
-    fetch(base + "/release.json", manifest_path)
+    fetch(
+        base + "/release.json",
+        manifest_path,
+        sha256=args.manifest_sha256 or None,
+        direct=direct,
+    )
     manifest = json.loads(manifest_path.read_text())
     files = {item["path"]: item for item in manifest["files"]}
 
     destination = Path(args.destination)
     wanted = [path for path in files if path.startswith(f"jp{args.jp}/")]
+    wanted += sorted(path for path in files if path.startswith("include/"))
     wanted.append("model/ggml-large-v3-turbo-q5_0.bin")
     wanted += sorted(path for path in files if path.startswith("lora/"))
     for relative in wanted:
@@ -100,13 +118,15 @@ def main() -> int:
             raise RuntimeError(f"release has no {relative}")
         if relative.startswith(f"jp{args.jp}/"):
             target = destination / relative.split("/", 1)[1]
+        elif relative.startswith("include/"):
+            target = destination / relative
         elif relative.startswith("lora/"):
             target = Path(args.model).parent / "lora" / relative.split("/", 1)[1]
         else:
             target = Path(args.model)
         print(f"[whisper-turbo] {relative} -> {target}", flush=True)
         fetch(base + "/" + urllib.parse.quote(relative), target,
-              item["size"], item["sha256"])
+              item["size"], item["sha256"], direct=direct)
         if relative.startswith(f"jp{args.jp}/bin/"):
             target.chmod(0o755)
     make_symlinks(destination / "lib")
@@ -115,7 +135,7 @@ def main() -> int:
     packages = manifest.get("cuda_runtime_packages", {}).get(f"jp{args.jp}", [])
     for package in packages:
         archive = Path("/tmp/whisper-cuda-runtime") / package["filename"]
-        fetch(package["url"], archive, package["size"], package["sha256"])
+        fetch(package["url"], archive, package["size"], package["sha256"], direct=False)
         subprocess.run(["dpkg-deb", "-x", str(archive),
                         str(destination / "cuda-runtime")], check=True)
         archive.unlink()

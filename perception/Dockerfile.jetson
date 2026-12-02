@@ -684,15 +684,43 @@ RUN if [ "${ASR_PROFILE}" = "icefall" ]; then \
 ENV LD_LIBRARY_PATH="/opt/asr-language-id/lib:${LD_LIBRARY_PATH}"
 
 # Single-model Whisper Turbo profile, layered on the icefall release above
-# (that release supplies the numeric grammar). The pinned ModelScope release
-# contains the prebuilt CUDA worker/libraries for both JetPack lines and the
-# Q5 GGML model; the runtime image has no nvcc.
+# (that release supplies the numeric grammar). The pinned JuiceFS HTTP release
+# contains the prebuilt CUDA libraries/headers for both JetPack lines and the
+# Q5 GGML model + resident LoRAs; whisper_turbo_worker.cc links libwhisper.so
+# with g++ (no nvcc needed in the runtime image).
 ARG TURBO_Q5=1
-ARG TURBO_RELEASE_REVISION=b8f1f927bde45fa72a343f4c945dc961144c2118
+ARG TURBO_RELEASE_BASE=http://172.28.4.81:34567/wangxinghong/asr/releases
+ARG TURBO_RELEASE_REVISION=v6-lid8-en50-adaptive-20261202
+ARG TURBO_MANIFEST_SHA256=0e570b4848bc3b60d9dd0dcb056bdb38739bb4a6dafc27bd70c83f61e7f3758b
 COPY perception/utils/install_whisper_turbo.py /tmp/install_whisper_turbo.py
+COPY perception/native/whisper_turbo_worker.cc /work/native/whisper_turbo_worker.cc
 RUN if [ "${TURBO_Q5}" = "1" ]; then \
-      python3 /tmp/install_whisper_turbo.py --jp ${JP_VERSION} --revision ${TURBO_RELEASE_REVISION} && \
-      chmod +x /opt/whisper-turbo/bin/whisper_turbo_worker && \
+      python3 /tmp/install_whisper_turbo.py \
+        --base-url "${TURBO_RELEASE_BASE}" \
+        --revision "${TURBO_RELEASE_REVISION}" \
+        --manifest-sha256 "${TURBO_MANIFEST_SHA256}" \
+        --jp "${JP_VERSION}" && \
+      if ! command -v g++ >/dev/null; then \
+        mv /usr/sbin/ldconfig /usr/sbin/ldconfig.real && \
+        printf '#!/bin/sh\nexit 0\n' > /usr/sbin/ldconfig && chmod +x /usr/sbin/ldconfig && \
+        apt-get update && apt-get install -y --no-install-recommends g++ && \
+        mv -f /usr/sbin/ldconfig.real /usr/sbin/ldconfig && \
+        { ldconfig || true; } && rm -rf /var/lib/apt/lists/*; \
+      fi && \
+      mkdir -p /opt/whisper-turbo/bin && \
+      WORKER_OUT="/opt/whisper-turbo/bin/whisper_turbo_worker" && \
+      if [ "${JP_VERSION}" = "511" ]; then \
+        WORKER_OUT="/opt/whisper-turbo/bin/whisper_turbo_worker.native"; \
+      fi && \
+      g++ -O3 -std=c++17 /work/native/whisper_turbo_worker.cc \
+        -I/opt/whisper-turbo/include \
+        -L/opt/whisper-turbo/lib \
+        -Wl,-rpath-link,/opt/whisper-turbo/lib \
+        -Wl,-rpath,/opt/whisper-turbo/lib \
+        -Wl,--allow-shlib-undefined \
+        -lwhisper \
+        -o "${WORKER_OUT}" && \
+      chmod +x /opt/whisper-turbo/bin/whisper_turbo_worker "${WORKER_OUT}" && \
       python3 -c "import yaml; p='/work/config.yaml'; cfg=yaml.safe_load(open(p)); [v.update(enabled=(k=='asr')) for k,v in cfg['plugins'].items() if isinstance(v,dict)]; a=cfg['plugins']['asr']; a.update(asr_model='whisper-turbo-q5', model_dir='/opt/asr-models/turbo', device='gpu', num_threads=2, language='auto', warmup=False, save_vad_segments=False); a['vad'].update(silence_ms=700, pre_roll_ms=250); a['kws']['trigger_mode']='vad'; yaml.safe_dump(cfg, open(p,'w'), allow_unicode=True, sort_keys=False)"; \
     fi
 ENV LD_LIBRARY_PATH="/opt/whisper-turbo/lib:${LD_LIBRARY_PATH}"

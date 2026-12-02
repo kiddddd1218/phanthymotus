@@ -19,6 +19,9 @@ import threading
 import time
 import wave
 from pathlib import Path
+from typing import List, Optional, Tuple
+
+import numpy as np
 
 from plugins.asr_numeric import NumericOutputNormalizer
 from plugins.numeric_dictation import normalize_long_numeric_dictation
@@ -28,8 +31,83 @@ log = logging.getLogger(__name__)
 DEFAULT_WORKER = "/opt/whisper-turbo/bin/whisper_turbo_worker"
 DEFAULT_NUMERIC_MANIFEST = "/opt/asr-models/icefall/manifest.json"
 LANGUAGES = ("en", "zh", "ja", "fr", "de", "es", "ru", "th")
+SPACE_LANGUAGES = ("en", "fr", "de", "es", "ru")
 CALL_TIMEOUT_S = 130.0
 LOAD_TIMEOUT_S = 60.0
+SAMPLE_RATE = 16000
+
+
+def _split_pcm_quiet(
+    pcm: bytes,
+    max_sec: float = 12.0,
+    min_sec: float = 5.0,
+    win_ms: int = 200,
+    sr: int = SAMPLE_RATE,
+) -> List[bytes]:
+    """Split mono 16 kHz PCM16 bytes > max_sec at lowest-RMS quiet valleys."""
+    samples = np.frombuffer(pcm, dtype="<i2")
+    n = len(samples)
+    max_s = int(max_sec * sr)
+    min_s = int(min_sec * sr)
+    if n <= max_s:
+        return [pcm]
+
+    hop = int(0.020 * sr)  # 320 samples (20 ms)
+    win_frames = max(1, win_ms // 20)
+    n_frames = n // hop
+    if n_frames <= win_frames:
+        return [pcm]
+
+    floats = samples[: n_frames * hop].astype(np.float32) / 32768.0
+    frame_e = np.mean(floats.reshape(n_frames, hop) ** 2, axis=1)
+    kernel = np.ones(win_frames, dtype=np.float32) / win_frames
+    smooth_e = np.convolve(frame_e, kernel, mode="same")
+
+    chunks: List[bytes] = []
+    pos = 0
+    tail_guard = int(3.0 * sr)
+    while n - pos > max_s:
+        lo_s = pos + min_s
+        hi_s = min(pos + max_s, n - tail_guard)
+        if hi_s <= lo_s:
+            hi_s = pos + max_s
+        lo_f = max(0, lo_s // hop)
+        hi_f = min(n_frames - 1, hi_s // hop)
+        if hi_f <= lo_f:
+            cut = min(n, pos + max_s)
+        else:
+            best_f = lo_f + int(np.argmin(smooth_e[lo_f : hi_f + 1]))
+            cut = min(n, best_f * hop)
+        if cut <= pos:
+            cut = min(n, pos + max_s)
+        chunks.append(samples[pos:cut].tobytes())
+        pos = cut
+    if pos < n:
+        chunks.append(samples[pos:].tobytes())
+    return chunks
+
+
+def _needs_subchunk_retry(reply: dict, detected: str, dur_s: float) -> Tuple[bool, float]:
+    """Return (should_retry, max_chunk_sec) for overflowed or collapsed long packets."""
+    segs = reply.get("segments")
+    if not isinstance(segs, list) or not segs or dur_s < 12.0:
+        return False, 0.0
+    toks = sum(int(s.get("n_tokens", 0)) for s in segs if isinstance(s, dict))
+    max_t1 = max((int(s.get("t1", 0)) for s in segs if isinstance(s, dict)), default=0) / 100.0
+    tok_rate = toks / max(0.5, dur_s)
+    nseg = len(segs)
+
+    # Thai GPT-2 BPE window overflow (n_text_ctx / 2 = 224 tokens) or dense-segment loop
+    if detected == "th" and dur_s > 12.0 and (
+        (toks > 240 and (tok_rate > 13.0 or max_t1 > dur_s + 2.0)) or nseg >= 18
+    ):
+        return True, 12.0
+
+    # Cross-language severe under-coverage collapse (e.g., 12 tokens across 25 s speech)
+    if toks > 0 and tok_rate < 1.8:
+        return True, 15.0
+
+    return False, 0.0
 
 
 class WhisperTurboAdapter:
@@ -124,39 +202,78 @@ class WhisperTurboAdapter:
             except json.JSONDecodeError:
                 log.warning("[asr] whisper-turbo ignored non-JSON worker line: %r", line[:200])
 
+    def _call_worker(self, pcm: bytes, extra: Optional[dict] = None) -> dict:
+        handle, path = tempfile.mkstemp(prefix="whisper-turbo-", suffix=".wav")
+        os.close(handle)
+        try:
+            with wave.open(path, "wb") as out:
+                out.setnchannels(1)
+                out.setsampwidth(2)
+                out.setframerate(SAMPLE_RATE)
+                out.writeframes(pcm)
+            payload = {"audio": path}
+            if extra:
+                payload.update(extra)
+            self._process.stdin.write(json.dumps(payload) + "\n")
+            self._process.stdin.flush()
+            reply = self._read(CALL_TIMEOUT_S)
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        if reply.get("error"):
+            raise RuntimeError("whisper-turbo worker error: " + str(reply["error"]))
+        return reply
+
     def _transcribe(self, wav_bytes: bytes, language: str) -> tuple[str, str]:
         with wave.open(io.BytesIO(wav_bytes), "rb") as audio:
-            if (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) != (1, 2, 16000):
+            if (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) != (1, 2, SAMPLE_RATE):
                 raise ValueError("ASR expects mono 16kHz PCM16 WAV audio")
             pcm = audio.readframes(audio.getnframes())
         if not pcm:
             return "", ""
+
+        dur_s = len(pcm) / float(SAMPLE_RATE * 2)
+        lang_arg = (language or "auto").strip().lower()
+        req_extra = {}
+        if lang_arg in LANGUAGES:
+            req_extra["decode_language"] = lang_arg
+            req_extra["adapter_language"] = lang_arg
+
         with self._lock:
             self._start()
-            handle, path = tempfile.mkstemp(prefix="whisper-turbo-", suffix=".wav")
-            os.close(handle)
-            try:
-                with wave.open(path, "wb") as out:
-                    out.setnchannels(1)
-                    out.setsampwidth(2)
-                    out.setframerate(16000)
-                    out.writeframes(pcm)
-                self._process.stdin.write(json.dumps({"audio": path}) + "\n")
-                self._process.stdin.flush()
-                reply = self._read(CALL_TIMEOUT_S)
-            finally:
-                try:
-                    os.unlink(path)
-                except OSError:
-                    pass
-        if reply.get("error"):
-            raise RuntimeError("whisper-turbo worker error: " + str(reply["error"]))
-        detected = str(reply.get("predicted_language") or "").strip().lower()
-        if detected not in LANGUAGES:
-            detected = ""
+            reply = self._call_worker(pcm, req_extra if req_extra else None)
+            detected = str(reply.get("predicted_language") or reply.get("base_lid") or "").strip().lower()
+            if detected not in LANGUAGES:
+                detected = lang_arg if lang_arg in LANGUAGES else ""
+            text = str(reply.get("raw_text") or "").strip()
+
+            retry, max_chunk_sec = _needs_subchunk_retry(reply, detected, dur_s)
+            if retry and detected in LANGUAGES:
+                chunks = _split_pcm_quiet(pcm, max_sec=max_chunk_sec)
+                if len(chunks) > 1:
+                    t_inc = 0.0 if detected == "th" else 0.2
+                    parts = []
+                    for ch_pcm in chunks:
+                        if not ch_pcm:
+                            continue
+                        sub_reply = self._call_worker(
+                            ch_pcm,
+                            {
+                                "adapter_language": detected,
+                                "decode_language": detected,
+                                "temperature_inc": t_inc,
+                            },
+                        )
+                        part = str(sub_reply.get("raw_text") or "").strip()
+                        if part:
+                            parts.append(part)
+                    joiner = " " if detected in SPACE_LANGUAGES else ""
+                    text = joiner.join(parts).strip()
+
         self.last_language = detected or None
         self.last_language_probability = None
-        text = str(reply.get("raw_text") or "").strip()
         return self._render(text, detected), detected
 
     def transcribe(self, wav_bytes: bytes, language: str = "auto") -> str:
