@@ -381,6 +381,10 @@ class _PoseNode(Node):
                  activity_mode: str = "rolling",
                  activity_segment_pause_s: float = 0.20,
                  activity_first_live_s: float = 0.0,
+                 activity_first_live_fallback_s: float = 0.0,
+                 activity_min_flush_gap_s: float = 0.0,
+                 activity_live_motion_thresh: float = 0.0,
+                 activity_suppress_early_none_s: float = 0.0,
                  activity_max_unflushed_s: float = 5.5,
                  activity_skip_stop_flush_if_emitted: bool = False,
                  segment_backend=None,
@@ -418,6 +422,12 @@ class _PoseNode(Node):
         self._activity_mode = str(activity_mode or "rolling")
         self._activity_segment_pause_s = max(0.05, float(activity_segment_pause_s or 0.20))
         self._activity_first_live_s = max(0.0, float(activity_first_live_s or 0.0))
+        self._activity_first_live_fallback_s = max(
+            self._activity_first_live_s, float(activity_first_live_fallback_s or 0.0)
+        )
+        self._activity_min_flush_gap_s = max(0.0, float(activity_min_flush_gap_s or 0.0))
+        self._activity_live_motion_thresh = max(0.0, float(activity_live_motion_thresh or 0.0))
+        self._activity_suppress_early_none_s = max(0.0, float(activity_suppress_early_none_s or 0.0))
         self._activity_max_unflushed_s = max(0.0, float(activity_max_unflushed_s or 0.0))
         self._activity_skip_stop_flush_if_emitted = bool(activity_skip_stop_flush_if_emitted)
         self._segment_backend = segment_backend
@@ -441,6 +451,9 @@ class _PoseNode(Node):
                 max_patches=16 if getattr(self._segment_backend, "has_rgb", False) else 0,
                 max_ctx_patches=4 if getattr(self._segment_backend, "has_rgb", False) else 0,
                 first_live_s=self._activity_first_live_s,
+                first_live_fallback_s=self._activity_first_live_fallback_s,
+                min_flush_gap_s=self._activity_min_flush_gap_s,
+                live_motion_thresh=self._activity_live_motion_thresh,
                 skip_stop_flush_if_emitted=self._activity_skip_stop_flush_if_emitted,
             )
         else:
@@ -733,7 +746,7 @@ class _PoseNode(Node):
                 self._rgb_patch_count += 1
             self._segment_buffer.record_observation(
                 capture_time,
-                mono_now,
+                max(mono_now, time.monotonic()),
                 boxes,
                 scores,
                 keypoints,
@@ -802,10 +815,41 @@ class _PoseNode(Node):
     def _run_segment_verdict(self, records: list, trigger: str) -> None:
         started = time.perf_counter()
         result = self._segment_backend.recognize_segment(records, trigger=trigger)
+        done_mono = time.monotonic()
         infer_ms = round((time.perf_counter() - started) * 1000.0, 2)
         if result is None:
+            if self._segment_buffer is not None:
+                self._segment_buffer.note_flush_done(done_mono)
             return
-        self._last_segment_activity = result.get("activity")
+        act = result.get("activity") or {}
+        if len(records) >= 2:
+            span_s = max(
+                float(records[-1][0] - records[0][0]),
+                float(records[-1][1] - records[0][1]),
+            )
+        else:
+            span_s = 0.0
+        # Suppress early prefix `'none'` (ID 38) verdicts caused by static standing lead-ins
+        # before the actor starts moving; genuine `'none'` clips emit cleanly once wall/clip
+        # span >= suppress_early_none_s (or at `quiet_confirm` / `stop_flush` / >= 0.90 conf).
+        if (
+            self._activity_suppress_early_none_s > 0.0
+            and trigger in ("live_segment", "live_segment_ske")
+            and (act.get("official_id") == 38 or act.get("name") == "none")
+            and span_s < self._activity_suppress_early_none_s
+            and float(act.get("score", 0.0) or 0.0) < 0.90
+        ):
+            if self._segment_buffer is not None:
+                self._segment_buffer.note_flush_done(done_mono, suppressed_early_none=True)
+            return
+        if self._segment_buffer is not None:
+            self._segment_buffer.note_flush_done(done_mono)
+        # Only carry mature verdicts (`continuous_fallback` / `quiet_confirm` / `stop_flush`)
+        # forward onto subsequent pose frames. Early `live_segment` prefix flushes still emit
+        # their own /poses verdict immediately (guaranteeing 0 misses on short clips) without
+        # spamming stale prefix guesses across 15+ future frames and outvoting mature flushes!
+        if trigger not in ("live_segment", "live_segment_ske"):
+            self._last_segment_activity = result.get("activity")
         wh = result["image_wh"]
         width, height = int(wh[0]), int(wh[1])
         half_w, half_h = max(width / 2.0, 1.0), max(height / 2.0, 1.0)
@@ -1397,6 +1441,16 @@ class PosePerceptionPlugin:
             plugin_cfg.get("activity_segment_pause_s", 0.20) or 0.20))
         self._activity_first_live_s = max(0.0, float(
             plugin_cfg.get("activity_first_live_s", 0.0) or 0.0))
+        self._activity_first_live_fallback_s = max(
+            self._activity_first_live_s,
+            float(plugin_cfg.get("activity_first_live_fallback_s", 0.0) or 0.0),
+        )
+        self._activity_min_flush_gap_s = max(0.0, float(
+            plugin_cfg.get("activity_min_flush_gap_s", 0.0) or 0.0))
+        self._activity_live_motion_thresh = max(0.0, float(
+            plugin_cfg.get("activity_live_motion_thresh", 0.0) or 0.0))
+        self._activity_suppress_early_none_s = max(0.0, float(
+            plugin_cfg.get("activity_suppress_early_none_s", 0.0) or 0.0))
         self._activity_max_unflushed_s = max(0.0, float(
             plugin_cfg.get("activity_max_unflushed_s", 5.5) or 0.0))
         self._activity_skip_stop_flush_if_emitted = bool(
@@ -1477,6 +1531,14 @@ class PosePerceptionPlugin:
                 "activity_segment_pause_s", self._activity_segment_pause_s) or 0.20)),
             "activity_first_live_s": max(0.0, float(icfg.get(
                 "activity_first_live_s", self._activity_first_live_s) or 0.0)),
+            "activity_first_live_fallback_s": max(0.0, float(icfg.get(
+                "activity_first_live_fallback_s", self._activity_first_live_fallback_s) or 0.0)),
+            "activity_min_flush_gap_s": max(0.0, float(icfg.get(
+                "activity_min_flush_gap_s", self._activity_min_flush_gap_s) or 0.0)),
+            "activity_live_motion_thresh": max(0.0, float(icfg.get(
+                "activity_live_motion_thresh", self._activity_live_motion_thresh) or 0.0)),
+            "activity_suppress_early_none_s": max(0.0, float(icfg.get(
+                "activity_suppress_early_none_s", self._activity_suppress_early_none_s) or 0.0)),
             "activity_max_unflushed_s": max(0.0, float(icfg.get(
                 "activity_max_unflushed_s", self._activity_max_unflushed_s) or 0.0)),
             "activity_skip_stop_flush_if_emitted": bool(icfg.get(
@@ -2039,6 +2101,10 @@ class PosePerceptionPlugin:
                 activity_mode=merged["activity_mode"],
                 activity_segment_pause_s=merged["activity_segment_pause_s"],
                 activity_first_live_s=merged["activity_first_live_s"],
+                activity_first_live_fallback_s=merged["activity_first_live_fallback_s"],
+                activity_min_flush_gap_s=merged["activity_min_flush_gap_s"],
+                activity_live_motion_thresh=merged["activity_live_motion_thresh"],
+                activity_suppress_early_none_s=merged["activity_suppress_early_none_s"],
                 activity_max_unflushed_s=merged["activity_max_unflushed_s"],
                 activity_skip_stop_flush_if_emitted=merged["activity_skip_stop_flush_if_emitted"],
                 segment_backend=segment_backend,
@@ -2674,6 +2740,14 @@ class PosePerceptionPlugin:
             self._activity_segment_pause_s = max(0.05, float(cfg["activity_segment_pause_s"]))
         if "activity_first_live_s" in cfg:
             self._activity_first_live_s = max(0.0, float(cfg["activity_first_live_s"]))
+        if "activity_first_live_fallback_s" in cfg:
+            self._activity_first_live_fallback_s = max(0.0, float(cfg["activity_first_live_fallback_s"]))
+        if "activity_min_flush_gap_s" in cfg:
+            self._activity_min_flush_gap_s = max(0.0, float(cfg["activity_min_flush_gap_s"]))
+        if "activity_live_motion_thresh" in cfg:
+            self._activity_live_motion_thresh = max(0.0, float(cfg["activity_live_motion_thresh"]))
+        if "activity_suppress_early_none_s" in cfg:
+            self._activity_suppress_early_none_s = max(0.0, float(cfg["activity_suppress_early_none_s"]))
         if "activity_max_unflushed_s" in cfg:
             self._activity_max_unflushed_s = max(0.0, float(cfg["activity_max_unflushed_s"]))
         if "activity_skip_stop_flush_if_emitted" in cfg:

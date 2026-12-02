@@ -92,6 +92,9 @@ class SegmentObservationBuffer:
         max_patches: int = 16,
         max_ctx_patches: int = 4,
         first_live_s: float = 0.0,
+        first_live_fallback_s: float = 0.0,
+        min_flush_gap_s: float = 0.0,
+        live_motion_thresh: float = 0.0,
         skip_stop_flush_if_emitted: bool = False,
     ):
         self.quiet_s = max(0.05, float(quiet_s))
@@ -99,22 +102,39 @@ class SegmentObservationBuffer:
         self.max_patches = max(4, int(max_patches))
         self.max_ctx_patches = max(0, int(max_ctx_patches))
         self.first_live_s = max(0.0, float(first_live_s))
+        self.first_live_fallback_s = max(self.first_live_s, float(first_live_fallback_s or 0.0))
+        self.min_flush_gap_s = max(0.0, float(min_flush_gap_s or 0.0))
+        self.live_motion_thresh = max(0.0, float(live_motion_thresh or 0.0))
         self.skip_stop_flush_if_emitted = bool(skip_stop_flush_if_emitted)
         self._lock = threading.Lock()
         self._records = deque()
         self._last_ingress_mono = 0.0
         self._first_ingress_mono = 0.0
         self._last_flush_mono = 0.0
+        self._last_flush_done_mono = 0.0
         self._emitted_for_segment = 0
         self._last_emitted_obs_count = 0
         self._last_emitted_was_quiet = False
         self._ewma_pose_ms = 0.0
+        self._anchor_kp = None
+        self._anchor_bh = 0.0
+        self._max_motion_disp = 0.0
+        self._motion_frames = 0
 
     def note_ingress(self, now_mono: float) -> None:
         with self._lock:
             if self._last_ingress_mono <= 0.0:
                 self._first_ingress_mono = float(now_mono)
             self._last_ingress_mono = float(now_mono)
+
+    def note_flush_done(self, done_mono: float, *, suppressed_early_none: bool = False) -> None:
+        """Record async flush completion so min_flush_gap_s caps CPU ORT duty cycle."""
+        with self._lock:
+            t_done = float(done_mono)
+            if t_done > self._last_flush_done_mono:
+                self._last_flush_done_mono = t_done
+            if suppressed_early_none and self._emitted_for_segment > 0:
+                self._emitted_for_segment -= 1
 
     def record_observation(
         self,
@@ -134,8 +154,7 @@ class SegmentObservationBuffer:
                     if self._ewma_pose_ms <= 0.0
                     else 0.5 * self._ewma_pose_ms + 0.5 * float(pose_ms)
                 )
-            done_mono = time.monotonic()
-            t_ref = max(float(now_mono), done_mono)
+            t_ref = float(now_mono)
             if self._first_ingress_mono <= 0.0:
                 self._first_ingress_mono = t_ref
             if t_ref > self._last_ingress_mono:
@@ -149,6 +168,28 @@ class SegmentObservationBuffer:
                 (int(frame_hw[0]), int(frame_hw[1])),
                 rgb_patch,
             ]
+            # O(1) motion-onset tracking relative to initial primary pose (prevents firing on static lead-in)
+            if len(rec[2]) > 0 and len(rec[4]) > 0:
+                best_i = int(np.argmax(rec[3])) if len(rec[3]) > 0 else 0
+                kp0 = rec[4][best_i]
+                b0 = rec[2][best_i]
+                bh = max(40.0, float(b0[3] - b0[1]))
+                if self._anchor_kp is None:
+                    self._anchor_kp = kp0.copy()
+                    self._anchor_bh = bh
+                elif kp0.shape == self._anchor_kp.shape and kp0.shape[0] >= 13:
+                    # Upper-body & torso joints (shoulders/elbows/wrists/hips = 5..12)
+                    vis = (kp0[5:13, 2] > 0.30) & (self._anchor_kp[5:13, 2] > 0.30)
+                    if vis.any():
+                        d = np.hypot(
+                            kp0[5:13, 0][vis] - self._anchor_kp[5:13, 0][vis],
+                            kp0[5:13, 1][vis] - self._anchor_kp[5:13, 1][vis],
+                        ) / max(self._anchor_bh, bh, 40.0)
+                        mx = float(d.max())
+                        if mx > self._max_motion_disp:
+                            self._max_motion_disp = mx
+                        if self.live_motion_thresh > 0.0 and mx >= self.live_motion_thresh:
+                            self._motion_frames += 1
             self._records.append(rec)
             cutoff = float(capture_t) - self.max_s
             while len(self._records) > 2 and self._records[0][0] < cutoff:
@@ -221,27 +262,51 @@ class SegmentObservationBuffer:
                     self._last_ingress_mono = 0.0
                     self._first_ingress_mono = 0.0
                     self._last_flush_mono = 0.0
+                    self._last_flush_done_mono = 0.0
                     self._emitted_for_segment = 0
                     self._last_emitted_obs_count = 0
                     self._last_emitted_was_quiet = False
+                    self._anchor_kp = None
+                    self._anchor_bh = 0.0
+                    self._max_motion_disp = 0.0
+                    self._motion_frames = 0
                 return None
 
             # Progressive live whole-clip emission (full [0..now] trajectory, never clears
-            # `_records`). Essential when an evaluator stops listening immediately at clip
-            # EOF before `quiet_confirm` or `stop_flush` can complete.
+            # `_records`). When `live_motion_thresh > 0`, waits past static standing lead-ins
+            # until real skeleton motion is detected (or `first_live_fallback_s` is reached for
+            # genuinely motionless `none` clips / micro-finger gestures).
             if (
                 self.first_live_s > 0.0
                 and self._emitted_for_segment == 0
-                and n >= 2
                 and self._first_ingress_mono > 0.0
-                and (float(now_mono) - self._first_ingress_mono) >= self.first_live_s
             ):
-                snap = list(self._records)
-                self._emitted_for_segment += 1
-                self._last_emitted_obs_count = n
-                self._last_emitted_was_quiet = False
-                self._last_flush_mono = float(now_mono)
-                return snap, "live_segment"
+                elapsed_first = float(now_mono) - self._first_ingress_mono
+                gap_ok = (
+                    self._last_flush_done_mono <= 0.0
+                    or (float(now_mono) - self._last_flush_done_mono) >= min(1.0, max(0.25, self.min_flush_gap_s * 0.5))
+                )
+                if gap_ok:
+                    if self.live_motion_thresh > 0.0:
+                        motion_ready = (
+                            elapsed_first >= self.first_live_s
+                            and n >= 4
+                            and self._motion_frames >= 2
+                        )
+                        fallback_ready = (
+                            elapsed_first >= self.first_live_fallback_s
+                            and n >= 3
+                        )
+                        fire_first = motion_ready or fallback_ready
+                    else:
+                        fire_first = (elapsed_first >= self.first_live_s and n >= 2)
+                    if fire_first:
+                        snap = list(self._records)
+                        self._emitted_for_segment += 1
+                        self._last_emitted_obs_count = n
+                        self._last_emitted_was_quiet = False
+                        self._last_flush_mono = float(now_mono)
+                        return snap, "live_segment"
 
             # Slow CPU pose safety-net emission for 1-2 frame clips under heavy CPU starvation.
             if self._emitted_for_segment == 0 and n >= 1 and self._ewma_pose_ms >= 420.0:
@@ -262,8 +327,14 @@ class SegmentObservationBuffer:
 
             ref_mono = self._last_flush_mono if self._last_flush_mono > 0.0 else self._first_ingress_mono
             min_new = 2 if (self.first_live_s > 0.0 and self._emitted_for_segment > 0) else 1
+            post_done_ok = (
+                self.min_flush_gap_s <= 0.0
+                or self._last_flush_done_mono <= 0.0
+                or (float(now_mono) - self._last_flush_done_mono) >= self.min_flush_gap_s
+            )
             if (
                 max_unflushed_s > 0.0
+                and post_done_ok
                 and (n - self._last_emitted_obs_count) >= min_new
                 and n >= 2
                 and ref_mono > 0.0
@@ -283,10 +354,15 @@ class SegmentObservationBuffer:
             self._last_ingress_mono = 0.0
             self._first_ingress_mono = 0.0
             self._last_flush_mono = 0.0
+            self._last_flush_done_mono = 0.0
             self._emitted_for_segment = 0
             self._last_emitted_obs_count = 0
             self._last_emitted_was_quiet = False
             self._ewma_pose_ms = 0.0
+            self._anchor_kp = None
+            self._anchor_bh = 0.0
+            self._max_motion_disp = 0.0
+            self._motion_frames = 0
 
 
 def _extended_wrists(kp: np.ndarray, width: int, height: int, extension: float = 0.35) -> list:

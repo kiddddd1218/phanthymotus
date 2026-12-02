@@ -482,6 +482,141 @@ class OfficialSegmentTests(unittest.TestCase):
             assert _wait_until(lambda: body_engine.calls >= 1, timeout=1.5)
             plugin.dispatch("pose", {"action": "stop"})
 
+    def test_v9_motion_aware_live_flush_and_min_flush_gap(self):
+        from plugins.official_segment import SegmentObservationBuffer
+
+        buf = SegmentObservationBuffer(
+            quiet_s=0.50,
+            first_live_s=1.50,
+            first_live_fallback_s=2.50,
+            min_flush_gap_s=2.20,
+            live_motion_thresh=0.10,
+            skip_stop_flush_if_emitted=True,
+        )
+        boxes = np.array([[100.0, 100.0, 300.0, 500.0]], dtype=np.float32)  # bh=400
+        scores = np.array([0.95], dtype=np.float32)
+        base_kp = np.zeros((1, 17, 3), dtype=np.float32)
+        base_kp[0, :, 0] = 200.0
+        base_kp[0, :, 1] = 250.0
+        base_kp[0, :, 2] = 0.90
+
+        # Static lead-in frames from t=0.0..1.8s: must NOT fire at first_live_s=1.50s!
+        t0 = 100.0
+        buf.note_ingress(t0)
+        for i in range(6):
+            ti = t0 + i * 0.35  # up to +1.75s
+            buf.record_observation(ti, ti, boxes, scores, base_kp, (640, 640))
+            popped = buf.pop_for_flush(ti, max_unflushed_s=3.50, allow_quiet=False)
+            self.assertIsNone(popped, "Static lead-in should not trigger before fallback")
+
+        # Real arm motion (wrist moves 60 px = 0.15 * bh >= 0.10) across 2 frames -> fires immediately!
+        moved_kp = base_kp.copy()
+        moved_kp[0, 10, 1] -= 60.0
+        buf.record_observation(t0 + 1.90, t0 + 1.90, boxes, scores, moved_kp, (640, 640))
+        self.assertIsNone(buf.pop_for_flush(t0 + 1.90, max_unflushed_s=3.50, allow_quiet=False))
+        buf.record_observation(t0 + 2.00, t0 + 2.00, boxes, scores, moved_kp, (640, 640))
+        popped1 = buf.pop_for_flush(t0 + 2.00, max_unflushed_s=3.50, allow_quiet=False)
+        self.assertIsNotNone(popped1)
+        self.assertEqual(popped1[1], "live_segment")
+
+        # Simulate slow flush finishing 4.0s later (t0 + 6.00s): min_flush_gap_s=2.20 MUST prevent immediate re-fire!
+        buf.note_flush_done(t0 + 6.00)
+        for dt in (6.10, 7.00, 8.00):
+            buf.record_observation(t0 + dt, t0 + dt, boxes, scores, moved_kp, (640, 640))
+            self.assertIsNone(
+                buf.pop_for_flush(t0 + dt, max_unflushed_s=3.50, allow_quiet=False),
+                "min_flush_gap_s must enforce post-completion cooldown to prevent 100% CPU saturation",
+            )
+        # At t0 + 8.30 (2.30s after done >= 2.20s AND 6.30s after start >= 3.50s), Flush #2 fires cleanly!
+        buf.record_observation(t0 + 8.30, t0 + 8.30, boxes, scores, moved_kp, (640, 640))
+        popped2 = buf.pop_for_flush(t0 + 8.30, max_unflushed_s=3.50, allow_quiet=False)
+        self.assertIsNotNone(popped2)
+        self.assertEqual(popped2[1], "continuous_fallback")
+
+    def test_v9_static_none_clip_emits_at_fallback_and_early_none_is_suppressed(self):
+        from plugins.official_segment import SegmentObservationBuffer
+
+        # Part A: genuinely motionless clip fires cleanly at first_live_fallback_s=2.50s
+        buf = SegmentObservationBuffer(
+            quiet_s=0.50,
+            first_live_s=1.50,
+            first_live_fallback_s=2.50,
+            min_flush_gap_s=2.20,
+            live_motion_thresh=0.10,
+            skip_stop_flush_if_emitted=True,
+        )
+        boxes = np.array([[100.0, 100.0, 300.0, 500.0]], dtype=np.float32)
+        scores = np.array([0.95], dtype=np.float32)
+        kp = np.zeros((1, 17, 3), dtype=np.float32)
+        kp[0, :, :2] = 200.0
+        kp[0, :, 2] = 0.90
+        t0 = 200.0
+        buf.note_ingress(t0)
+        for dt in (0.0, 0.8, 1.6, 2.2):
+            buf.record_observation(t0 + dt, t0 + dt, boxes, scores, kp, (640, 640))
+            self.assertIsNone(buf.pop_for_flush(t0 + dt, max_unflushed_s=3.50, allow_quiet=False))
+        buf.record_observation(t0 + 2.55, t0 + 2.55, boxes, scores, kp, (640, 640))
+        popped = buf.pop_for_flush(t0 + 2.55, max_unflushed_s=3.50, allow_quiet=False)
+        self.assertIsNotNone(popped)
+        self.assertEqual(popped[1], "live_segment")
+
+        # Part B: early low-confidence 'none' (id 38, idx 37) on < suppress_early_none_s is withheld!
+        class _EarlyNoneThenActionEngine(_FakeBodyEngine):
+            def __init__(self):
+                super().__init__(target_idx=37)
+
+            def infer(self, blob):
+                self.calls += 1
+                logits = np.full((1, 126), -1.0, dtype=np.float32)
+                if self.calls == 1:
+                    # Moderate-confidence 'none' (~0.55 softmax < 0.90) on early prefix
+                    logits[0, 37] = 4.5
+                else:
+                    # Real action ("wear jacket", idx 4) on mature clip
+                    logits[0, 4] = 8.0
+                return logits
+
+        body_engine = _EarlyNoneThenActionEngine()
+        plugin, _ = _plugin(
+            {
+                "action_backend": "official126",
+                "official_action_manifest": str(self.root / "artifact.json"),
+                "activity_mode": "segment",
+                "activity_segment_pause_s": 0.40,
+                "activity_first_live_s": 0.15,
+                "activity_first_live_fallback_s": 0.15,
+                "activity_max_unflushed_s": 0.30,
+                "activity_min_flush_gap_s": 0.15,
+                "activity_suppress_early_none_s": 0.45,
+                "activity_skip_stop_flush_if_emitted": True,
+                "fps": 30,
+                "max_persons": 1,
+                "label_hold": 1,
+            }
+        )
+        with patch("plugins.official_action._OnnxEngine", return_value=body_engine):
+            plugin.dispatch("pose", {"action": "start", "input_topic": "/cam/early_none"})
+            node = plugin._nodes["/cam/early_none"]
+            for _ in range(18):
+                node._image_cb(_FakeCompressedImage(frame_bytes()))
+                time.sleep(0.05)
+            assert _wait_until(
+                lambda: any(
+                    (json.loads(m)["persons"][0].get("activity") == "wear jacket")
+                    for m in node._pub.messages
+                    if json.loads(m)["persons"]
+                ),
+                timeout=2.0,
+            )
+            published_acts = [
+                json.loads(m)["persons"][0]["activity"]
+                for m in node._pub.messages
+                if json.loads(m)["persons"] and "activity" in json.loads(m)["persons"][0]
+            ]
+            self.assertNotIn("none", published_acts)
+            self.assertIn("wear jacket", published_acts)
+            plugin.dispatch("pose", {"action": "stop"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -286,8 +286,12 @@ plugins:
     activity_interval_s: 0.35
     activity_mode: segment
     activity_segment_pause_s: 0.25
-    activity_first_live_s: 0.60
-    activity_max_unflushed_s: 1.50
+    activity_first_live_s: 1.50
+    activity_first_live_fallback_s: 2.20
+    activity_max_unflushed_s: 2.40
+    activity_min_flush_gap_s: 1.40
+    activity_live_motion_thresh: 0.08
+    activity_suppress_early_none_s: 2.05
     activity_skip_stop_flush_if_emitted: true
     enabled: true
     namespace: ""       # auto-detect from hostname if empty
