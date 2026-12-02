@@ -35,6 +35,8 @@ SPACE_LANGUAGES = ("en", "fr", "de", "es", "ru")
 CALL_TIMEOUT_S = 130.0
 LOAD_TIMEOUT_S = 60.0
 SAMPLE_RATE = 16000
+MAX_AUDIO_SAMPLES = SAMPLE_RATE * 600  # 10 min cap matching native worker
+CHUNK_SPEECH_RMS_THRESHOLD = 0.002
 
 
 def _split_pcm_quiet(
@@ -123,6 +125,7 @@ class WhisperTurboAdapter:
         self._num_threads = int(num_threads)
         self._lock = threading.RLock()
         self._process = None
+        self._read_buf = b""
         self._numeric = None
         self.last_language = None
         self.last_language_probability = None
@@ -157,9 +160,67 @@ class WhisperTurboAdapter:
             return self._numeric.normalize(text, language)
         return normalize_long_numeric_dictation(text, language)
 
-    def _start(self):
+    @staticmethod
+    def _terminate_process(process, immediate: bool = False) -> None:
+        if process is None:
+            return
+        try:
+            if process.stdin:
+                process.stdin.close()
+        except OSError:
+            pass
+        if immediate:
+            try:
+                process.terminate()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=3)
+            return
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+
+    def _read_from(self, process, buf: bytearray, timeout: float) -> dict:
+        deadline = time.monotonic() + timeout
+        fd = process.stdout.fileno()
+        while True:
+            while b"\n" in buf:
+                idx = buf.index(b"\n")
+                raw_line = bytes(buf[:idx])
+                del buf[: idx + 1]
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    return json.loads(line)
+                except json.JSONDecodeError:
+                    log.warning("[asr] whisper-turbo ignored non-JSON worker line: %r", line[:200])
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("whisper-turbo worker response timeout")
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                raise TimeoutError("whisper-turbo worker response timeout")
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                raise RuntimeError("whisper-turbo worker exited")
+            buf.extend(chunk)
+
+    def _start(self, timeout: float = LOAD_TIMEOUT_S):
         if self._process is not None and self._process.poll() is None:
             return
+        if timeout <= 0:
+            raise TimeoutError("whisper-turbo worker startup deadline exhausted")
         if not self._worker.is_file():
             raise FileNotFoundError("Whisper Turbo worker not found: %s" % self._worker)
         if not self._model.is_file():
@@ -176,32 +237,29 @@ class WhisperTurboAdapter:
             preload.append(libcuda)
         if preload:
             env["LD_PRELOAD"] = " ".join(preload)
-        self._process = subprocess.Popen(
+        proc = subprocess.Popen(
             [str(self._worker), str(self._model)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, bufsize=1, env=env)
-        ready = self._read(LOAD_TIMEOUT_S)
-        if not ready.get("ready") or not ready.get("gpu"):
-            raise RuntimeError("Whisper Turbo worker did not open on CUDA: %r" % ready)
+            bufsize=0, env=env)
+        buf = bytearray()
+        try:
+            ready = self._read_from(proc, buf, timeout)
+            if not ready.get("ready") or not ready.get("gpu"):
+                raise RuntimeError("Whisper Turbo worker did not open on CUDA: %r" % ready)
+        except Exception:
+            self._terminate_process(proc, immediate=True)
+            raise
+        self._process = proc
+        self._read_buf = bytes(buf)
         log.info("[asr] whisper-turbo worker ready: load=%.2fs model=%s",
                  ready.get("load_s", 0.0), self._model)
 
     def _read(self, timeout: float) -> dict:
-        deadline = time.monotonic() + timeout
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("whisper-turbo worker response timeout")
-            ready, _, _ = select.select([self._process.stdout], [], [], remaining)
-            if not ready:
-                raise TimeoutError("whisper-turbo worker response timeout")
-            line = self._process.stdout.readline()
-            if not line:
-                raise RuntimeError("whisper-turbo worker exited")
-            try:
-                return json.loads(line)
-            except json.JSONDecodeError:
-                log.warning("[asr] whisper-turbo ignored non-JSON worker line: %r", line[:200])
+        buf = bytearray(self._read_buf)
+        try:
+            return self._read_from(self._process, buf, timeout)
+        finally:
+            self._read_buf = bytes(buf)
 
     def _call_worker(
         self, pcm: bytes, extra: Optional[dict] = None, timeout: float = CALL_TIMEOUT_S
@@ -220,13 +278,13 @@ class WhisperTurboAdapter:
             if extra:
                 payload.update(extra)
             try:
-                self._process.stdin.write(json.dumps(payload) + "\n")
+                self._process.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
                 self._process.stdin.flush()
                 reply = self._read(timeout)
             except (TimeoutError, OSError, RuntimeError):
-                # Reap a timed-out or broken worker so a late buffered reply
-                # can never bleed into the next caller's request.
-                self.close()
+                # Reap a timed-out or broken worker immediately so a late
+                # buffered reply can never bleed into the next caller's request.
+                self.close(immediate=True)
                 raise
         finally:
             try:
@@ -241,7 +299,10 @@ class WhisperTurboAdapter:
         with wave.open(io.BytesIO(wav_bytes), "rb") as audio:
             if (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) != (1, 2, SAMPLE_RATE):
                 raise ValueError("ASR expects mono 16kHz PCM16 WAV audio")
-            pcm = audio.readframes(audio.getnframes())
+            nframes = audio.getnframes()
+            if nframes > MAX_AUDIO_SAMPLES:
+                raise ValueError("ASR audio exceeds maximum packet length (%d samples)" % MAX_AUDIO_SAMPLES)
+            pcm = audio.readframes(nframes)
         if not pcm:
             return "", ""
 
@@ -253,8 +314,8 @@ class WhisperTurboAdapter:
             req_extra["adapter_language"] = lang_arg
 
         with self._lock:
+            self._start(timeout=LOAD_TIMEOUT_S)
             packet_deadline = time.monotonic() + CALL_TIMEOUT_S
-            self._start()
             remaining = packet_deadline - time.monotonic()
             reply = self._call_worker(pcm, req_extra if req_extra else None, timeout=remaining)
             detected = str(reply.get("predicted_language") or reply.get("base_lid") or "").strip().lower()
@@ -278,7 +339,11 @@ class WhisperTurboAdapter:
                             retry_ok = False
                             break
                         try:
-                            self._start()
+                            self._start(timeout=min(LOAD_TIMEOUT_S, remaining))
+                            remaining = packet_deadline - time.monotonic()
+                            if remaining <= 0.5:
+                                retry_ok = False
+                                break
                             sub_reply = self._call_worker(
                                 ch_pcm,
                                 {
@@ -293,7 +358,14 @@ class WhisperTurboAdapter:
                             retry_ok = False
                             break
                         part = str(sub_reply.get("raw_text") or "").strip()
-                        if part:
+                        if not part:
+                            ch_arr = np.frombuffer(ch_pcm, dtype="<i2").astype(np.float32) / 32768.0
+                            ch_rms = float(np.sqrt(np.mean(ch_arr ** 2))) if len(ch_arr) else 0.0
+                            if ch_rms >= CHUNK_SPEECH_RMS_THRESHOLD:
+                                log.warning("[asr] whisper-turbo speech sub-chunk returned empty (rms=%.4f); keeping first pass", ch_rms)
+                                retry_ok = False
+                                break
+                        else:
                             parts.append(part)
                     if retry_ok and parts:
                         joiner = " " if detected in SPACE_LANGUAGES else ""
@@ -319,25 +391,11 @@ class WhisperTurboAdapter:
         tags = {"lang": detected} if detected else {}
         return text, tags, None
 
-    def close(self):
+    def close(self, immediate: bool = False):
         with self._lock:
             process, self._process = self._process, None
-        if process is None:
-            return
-        try:
-            if process.stdin:
-                process.stdin.close()
-        except OSError:
-            pass
-        try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=5)
+            self._read_buf = b""
+        self._terminate_process(process, immediate=immediate)
 
     def __del__(self):
         if hasattr(self, "_lock"):

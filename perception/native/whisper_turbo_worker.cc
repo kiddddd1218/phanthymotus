@@ -27,6 +27,8 @@ using Clock = std::chrono::steady_clock;
 static const std::vector<std::string> kDefaultLangs = {
     "zh", "en", "ja", "th", "fr", "de", "es", "ru"
 };
+static constexpr size_t kMaxAudioSamples = 16000ULL * 600ULL; // 10 min cap
+static constexpr size_t kMaxTailSamples = 16000ULL * 10ULL;   // 10 s cap
 
 std::vector<float> Wave(const std::string &path) {
     std::ifstream f(path, std::ios::binary);
@@ -47,7 +49,10 @@ std::vector<float> Wave(const std::string &path) {
             valid = fmt == 1 && channels == 1 && rate == 16000 && bits == 16;
         } else if (!std::memcmp(tag, "data", 4)) {
             if (!valid || n % 2) throw std::runtime_error("Expected mono16k PCM16");
-            std::vector<int16_t> raw(n / 2);
+            const size_t n_samples = static_cast<size_t>(n) / 2;
+            if (n_samples > kMaxAudioSamples)
+                throw std::runtime_error("audio_too_long");
+            std::vector<int16_t> raw(n_samples);
             f.read(reinterpret_cast<char *>(raw.data()), n);
             if (!f) throw std::runtime_error("Truncated PCM");
             std::vector<float> x(raw.size());
@@ -116,8 +121,6 @@ int main(int argc, char **argv) {
             setenv("ASR_RESET_RNG", q.value("reset_rng", true) ? "1" : "0", 1);
             auto x = Wave(q.at("audio"));
             const size_t original_samples = x.size();
-            constexpr size_t kMaxAudioSamples = 16000ULL * 600ULL; // 10 min cap
-            constexpr size_t kMaxTailSamples = 16000ULL * 10ULL;   // 10 s cap
             int64_t tail_raw = 4800;
             if (q.contains("tail_samples")) {
                 if (!q.at("tail_samples").is_number_integer())

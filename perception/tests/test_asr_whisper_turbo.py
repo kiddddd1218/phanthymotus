@@ -313,3 +313,68 @@ def test_is_direct_url_rfc1918_exact():
     assert _is_direct_url("http://127.0.0.1:8000/file") is True
     assert _is_direct_url("http://172.32.0.1/public") is False
     assert _is_direct_url("https://developer.download.nvidia.com/compute/cuda/a.deb") is False
+
+
+def test_startup_timeout_reaps_worker_and_preserves_order(tmp_path, monkeypatch):
+    import pytest
+    import plugins.whisper_turbo as wt
+
+    state_file = tmp_path / "start_count.txt"
+    worker = tmp_path / "worker"
+    worker.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys, time\n"
+        f"state = {str(state_file)!r}\n"
+        "try:\n"
+        "    n = int(open(state).read()) + 1\n"
+        "except FileNotFoundError:\n"
+        "    n = 1\n"
+        "open(state, 'w').write(str(n))\n"
+        "if n == 1:\n"
+        "    time.sleep(0.5)\n"
+        "print(json.dumps({'ready': True, 'gpu': True, 'load_s': 0.01}), flush=True)\n"
+        "k = 0\n"
+        "for line in sys.stdin:\n"
+        "    k += 1\n"
+        "    print(json.dumps({'raw_text': f'reply-{n}-{k}', 'predicted_language': 'en'}), flush=True)\n"
+    )
+    worker.chmod(0o755)
+    (tmp_path / "model.bin").write_bytes(b"model")
+    monkeypatch.setenv("WHISPER_TURBO_WORKER", str(worker))
+    monkeypatch.setattr(wt, "LOAD_TIMEOUT_S", 0.15)
+    adapter = WhisperTurboAdapter(str(tmp_path), "gpu", 2)
+    try:
+        with pytest.raises(TimeoutError):
+            adapter.transcribe_rich(_wav_bytes(), "auto")
+        t1, _ = adapter.transcribe_rich(_wav_bytes(), "auto")
+        t2, _ = adapter.transcribe_rich(_wav_bytes(), "auto")
+    finally:
+        adapter.close()
+    assert t1 == "reply-2-1"
+    assert t2 == "reply-2-2"
+    assert int(state_file.read_text()) == 2
+
+
+def test_retry_partial_empty_speech_chunk_keeps_first_pass(tmp_path, monkeypatch):
+    worker = tmp_path / "worker"
+    log_path = tmp_path / "reqs.jsonl"
+    replies = [
+        {
+            "raw_text": "usable first pass",
+            "predicted_language": "es",
+            "base_lid": "es",
+            "segments": [{"t0": 0, "t1": 2400, "n_tokens": 12}],
+        },
+        {"raw_text": "only first half", "predicted_language": "es"},
+        {"raw_text": "", "predicted_language": "es"},
+    ]
+    _scripted_worker(worker, log_path, replies)
+    (tmp_path / "model.bin").write_bytes(b"model")
+    monkeypatch.setenv("WHISPER_TURBO_WORKER", str(worker))
+    adapter = WhisperTurboAdapter(str(tmp_path), "gpu", 2)
+    try:
+        text, tags = adapter.transcribe_rich(_speech_with_valley_wav(24.0, 12.0), "auto")
+    finally:
+        adapter.close()
+    assert text == "usable first pass"
+    assert tags == {"lang": "es"}
