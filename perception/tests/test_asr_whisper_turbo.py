@@ -378,3 +378,38 @@ def test_retry_partial_empty_speech_chunk_keeps_first_pass(tmp_path, monkeypatch
         adapter.close()
     assert text == "usable first pass"
     assert tags == {"lang": "es"}
+
+
+def test_silence_peak_thold_validation_and_forwarding(tmp_path, monkeypatch):
+    import json
+    import pytest
+
+    worker = tmp_path / "worker"
+    log_path = tmp_path / "reqs.jsonl"
+    replies = [
+        {
+            "raw_text": "short",
+            "predicted_language": "es",
+            "base_lid": "es",
+            "segments": [{"t0": 0, "t1": 2400, "n_tokens": 12}],
+        },
+        {"raw_text": "part one", "predicted_language": "es"},
+        {"raw_text": "part two", "predicted_language": "es"},
+    ]
+    _scripted_worker(worker, log_path, replies)
+    (tmp_path / "model.bin").write_bytes(b"model")
+    monkeypatch.setenv("WHISPER_TURBO_WORKER", str(worker))
+
+    for bad in (True, -0.1, 1.5, float("nan")):
+        with pytest.raises(ValueError):
+            WhisperTurboAdapter(str(tmp_path), "gpu", 2, silence_peak_thold=bad)
+
+    adapter = WhisperTurboAdapter(str(tmp_path), "gpu", 2, silence_peak_thold=0.0)
+    try:
+        text, _ = adapter.transcribe_rich(_speech_with_valley_wav(24.0, 12.0), "auto")
+    finally:
+        adapter.close()
+    assert text == "part one part two"
+    sent = [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
+    assert len(sent) == 3
+    assert all(req.get("silence_peak_thold") == 0.0 for req in sent)

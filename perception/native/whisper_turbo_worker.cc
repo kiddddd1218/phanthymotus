@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <dirent.h>
@@ -29,6 +30,7 @@ static const std::vector<std::string> kDefaultLangs = {
 };
 static constexpr size_t kMaxAudioSamples = 16000ULL * 600ULL; // 10 min cap
 static constexpr size_t kMaxTailSamples = 16000ULL * 10ULL;   // 10 s cap
+static constexpr float kSilencePeakThreshold = 1e-6f; // digital zero (PCM16 peak == 0)
 
 std::vector<float> Wave(const std::string &path) {
     std::ifstream f(path, std::ios::binary);
@@ -86,8 +88,13 @@ static std::map<std::string, int> LoadAdapters(whisper_context *ctx, const char 
         std::string name(e->d_name);
         if (name.size() != 7 || name.substr(2) != ".wslr") continue;  // <2-letter-lang>.wslr
         std::string lang = name.substr(0, 2);
-        int idx = whisper_lora_load(ctx, (dir + "/" + name).c_str());
-        if (idx >= 0) loaded[lang] = idx;
+        std::string full = dir + "/" + name;
+        int idx = whisper_lora_load(ctx, full.c_str());
+        if (idx < 0) {
+            closedir(d);
+            throw std::runtime_error("lora_load_failed:" + full);
+        }
+        loaded[lang] = idx;
     }
     closedir(d);
     return loaded;
@@ -99,8 +106,18 @@ int main(int argc, char **argv) {
     auto cp = whisper_context_default_params(); cp.use_gpu = true;
     auto *ctx = whisper_init_from_file_with_params(argv[1], cp);
     if (!ctx) return 3;
-    auto adapters = LoadAdapters(ctx, argv[1]);
+    std::map<std::string, int> adapters;
+    try {
+        adapters = LoadAdapters(ctx, argv[1]);
+    } catch (const std::exception &e) {
+        std::cout << Json({{"ready", false}, {"error", e.what()}, {"worker_pid", getpid()}}).dump() << std::endl;
+        std::cerr << "[whisper_turbo_worker] " << e.what() << std::endl;
+        whisper_free(ctx);
+        return 4;
+    }
     whisper_lora_set(ctx, -1);
+    std::vector<std::string> lora_langs;
+    for (const auto &kv : adapters) lora_langs.push_back(kv.first);
     const int max_lang = whisper_lang_max_id() + 1;
     std::cout << Json({{"ready", true}, {"worker_pid", getpid()},
         {"load_s", std::chrono::duration<double>(Clock::now() - started).count()},
@@ -108,9 +125,11 @@ int main(int argc, char **argv) {
         {"no_context", true}, {"translate", false}, {"temperature", 0},
         {"temperature_inc", 0.2}, {"th_temperature_inc", 0.0},
         {"en_scale", 0.50}, {"en_min_p2", 0.22},
+        {"silence_peak_thold", kSilencePeakThreshold},
         {"restrict_langs", kDefaultLangs},
         {"sampling", "greedy"}, {"best_of", 1}, {"no_timestamps", false},
         {"lora_adapters", adapters.size()},
+        {"lora_languages", lora_langs},
         {"gpu", true}, {"timeout_s", 120}}).dump() << std::endl;
 
     std::string line;
@@ -133,6 +152,38 @@ int main(int argc, char **argv) {
             if (original_samples > kMaxAudioSamples ||
                 original_samples + tail > static_cast<size_t>(INT_MAX))
                 throw std::runtime_error("audio_too_long");
+
+            double sil_thold_d = static_cast<double>(kSilencePeakThreshold);
+            if (q.contains("silence_peak_thold")) {
+                const auto &sv = q.at("silence_peak_thold");
+                if (!sv.is_number() || sv.is_boolean())
+                    throw std::runtime_error("invalid_silence_peak_thold");
+                sil_thold_d = sv.get<double>();
+                if (!std::isfinite(sil_thold_d) || sil_thold_d < 0.0 || sil_thold_d > 1.0)
+                    throw std::runtime_error("silence_peak_thold_out_of_range");
+            }
+            float peak = 0.0f;
+            for (float s : x) {
+                float a = std::fabs(s);
+                if (a > peak) peak = a;
+            }
+            if (original_samples == 0 || (sil_thold_d > 0.0 && static_cast<double>(peak) < sil_thold_d)) {
+                const double decode_s = std::chrono::duration<double>(Clock::now() - deadline.started).count();
+                struct rusage usage{}; getrusage(RUSAGE_SELF, &usage);
+                const std::string req_decode = q.value("decode_language", std::string("auto"));
+                std::cout << Json({
+                    {"worker_pid", getpid()}, {"decode_s", decode_s},
+                    {"hwm_mib", usage.ru_maxrss / 1024.0},
+                    {"input_samples", original_samples},
+                    {"padded_samples", original_samples}, {"tail_samples", 0},
+                    {"return_code", 0}, {"timeout", false}, {"silence_skipped", true},
+                    {"lora", ""}, {"base_lid", ""}, {"decode_language", req_decode},
+                    {"lid_s", ""}, {"segments", Json::array()},
+                    {"raw_text", ""}, {"predicted_language_id", -1},
+                    {"predicted_language", "unknown"}
+                }).dump() << std::endl;
+                continue;
+            }
             x.resize(original_samples + tail, 0.0f); // Exactly one 300ms tail by default.
 
             std::string det;

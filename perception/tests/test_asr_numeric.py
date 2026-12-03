@@ -79,3 +79,67 @@ def test_missing_optional_grammar_preserves_text(tmp_path, caplog):
 
 def test_unsupported_language_is_unchanged(tmp_path):
     assert NumericOutputNormalizer(tmp_path).normalize("uno due", "it") == "uno due"
+
+
+def _offline_normalizer(tmp_path, model_names=("GPT", "GPT-4.1", "Whisper large-v3", "4Paradigm")):
+    """Build a normalizer with minimal lexicon.json and no kaldifst dependency."""
+    import json
+    lexicon = {
+        "digits": {
+            "en": ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"],
+            "fr": ["zéro", "un", "deux", "trois", "quatre", "cinq", "six", "sept", "huit", "neuf"],
+            "de": ["null", "eins", "zwei", "drei", "vier", "fünf", "sechs", "sieben", "acht", "neun"],
+            "th": ["ศูนย์", "หนึ่ง เอ็ด", "สอง ยี่", "สาม", "สี่", "ห้า", "หก", "เจ็ด", "แปด", "เก้า"],
+        },
+        "words": {"en": ["one", "two"], "fr": ["un", "deux"], "de": ["eins", "zwei"]},
+        "extra": {"en": "", "fr": "", "de": ""},
+        "connectors": {"en": ["and"], "fr": ["et"], "de": ["und"]},
+        "percent": {"en": "percent", "fr": "pour cent", "de": "prozent", "th": "เปอร์เซ็นต์"},
+    }
+    (tmp_path / "lexicon.json").write_text(json.dumps(lexicon, ensure_ascii=False))
+    norm = NumericOutputNormalizer(tmp_path, model_names)
+    norm._rewrite = lambda text, lang: text
+    return norm
+
+
+def test_nested_model_and_alphanumeric_protection_does_not_leak_placeholder(tmp_path):
+    norm = _offline_normalizer(tmp_path)
+    out = norm.normalize("Cross-Attention. GPT-G5, Encoder, Decoder, GPT-4.1.", "fr")
+    assert "zzasrprotected" not in out
+    assert "GPT-G5" in out
+    assert "GPT-4.1" in out
+
+
+def test_longest_protected_match_and_single_pass_restore_prevent_corruption(tmp_path):
+    norm = _offline_normalizer(tmp_path, ("GPT", "Whisper large-v3", "4Paradigm", "4Paradigm Group"))
+    assert norm.normalize("Modell GPT-1.234 von 4Paradigm Group.", "de") == "Modell GPT-1.234 von 4Paradigm Group."
+    # Intersecting spans (model name overlapping version identifier) must merge cleanly.
+    assert norm.normalize("Whisper large-v3.1.234", "de") == "Whisper large-v3.1.234"
+    # Adjacent protected tokens must not collapse across placeholder boundaries.
+    assert norm.normalize("a@b.com+c@d.com", "en") == "a@b.com+c@d.com"
+    # Literal placeholder text inside a URL must never be expanded or resubstituted.
+    url_text = "See GPT and https://example.com/zzasrprotectedzazz/path"
+    assert norm.normalize(url_text, "en") == url_text
+
+
+def test_multi_comma_numeric_id_strips_commas_and_preserves_short_lists(tmp_path):
+    norm = _offline_normalizer(tmp_path)
+    out = norm.normalize("order number 41,852,903,7614.", "en")
+    assert "418529037614" in out
+    assert "41.852" not in out
+    assert norm.normalize("18,610,223,345.", "en") == "18610223345"
+    assert norm.normalize("Steps 1,2,3.", "en") == "Steps 1,2,3."
+    assert norm.normalize("Years 1999,2000,2001", "en") == "Years 1999,2000,2001"
+    assert norm.normalize("Years to avoid: 1999,2000,2001", "en") == "Years to avoid: 1999,2000,2001"
+
+
+def test_thai_preserves_approximate_range_handles_percent_and_keeps_codes(tmp_path):
+    norm = _offline_normalizer(tmp_path)
+    assert norm.normalize("ปลูกได้สองสามต้น", "th") == "ปลูกได้สองสามต้น"
+    assert norm.normalize("รหัสสองสาม", "th") == "รหัส23"
+    assert norm.normalize("รหัส: สองสาม", "th") == "รหัส: 23"
+    assert norm.normalize("รหัส #สองสาม", "th") == "รหัส #23"
+    assert norm.normalize("รหัสห้าเก้าหนึ่ง", "th") == "รหัส591"
+    # Ambiguous ร้อยละสองสาม must not abort normalization or corrupt preceding numbers.
+    assert norm.normalize("ร้อยละสองสาม รหัสห้าเก้าหนึ่ง", "th") == "ร้อยละสองสาม รหัส591"
+    assert norm.normalize("ข้อสาม ร้อยละสองสาม", "th") == "ข้อสาม ร้อยละสองสาม"

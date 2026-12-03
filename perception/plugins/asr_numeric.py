@@ -59,24 +59,53 @@ class NumericOutputNormalizer:
         return r"(?<![A-Za-z0-9])" + r"[\s_-]*".join(re.escape(c) for c in chars) + r"(?![A-Za-z0-9])"
 
     def _protect(self, text):
-        protected = []
+        prefix = "zzasrprotectedz"
+        while prefix in text:
+            prefix += "z"
 
-        def save(match):
-            protected.append(match.group())
-            number = len(protected)
-            suffix = ""
-            while number:
-                number, digit = divmod(number - 1, 26)
-                suffix = chr(97 + digit) + suffix
-            return "zzasrprotected" + suffix + "zz"
-
+        patterns = [
+            r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]+\b",
+            r"https?://\S+",
+            r"\b(?=[A-Za-z0-9_.+-]*[0-9])(?=[A-Za-z0-9_.+-]*[A-Za-z])[A-Za-z0-9_][A-Za-z0-9_.+-]*\b",
+        ]
         if self.model_names:
-            pattern = "|".join(self._name_pattern(n) for n in sorted(self.model_names, key=len, reverse=True))
-            text = re.sub(pattern, save, text, flags=re.I)
-        text = re.sub(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]+\b|https?://\S+|"
-                      r"\b(?=[A-Za-z0-9_.+-]*[0-9])(?=[A-Za-z0-9_.+-]*[A-Za-z])[A-Za-z0-9_][A-Za-z0-9_.+-]*\b",
-                      save, text)
-        return text, protected
+            patterns.append(
+                "|".join(self._name_pattern(n) for n in sorted(self.model_names, key=len, reverse=True))
+            )
+
+        candidates = []
+        for pat in patterns:
+            for m in re.finditer(pat, text, flags=re.I):
+                candidates.append((m.start(), m.end()))
+        if not candidates:
+            return text, {}, prefix
+
+        # Earliest start first; merge intersecting spans through their furthest end.
+        candidates.sort(key=lambda span: (span[0], -(span[1] - span[0])))
+        selected = []
+        for start, end in candidates:
+            if selected and start < selected[-1][1]:
+                if end > selected[-1][1]:
+                    selected[-1] = (selected[-1][0], end)
+            else:
+                selected.append((start, end))
+
+        # Use [a-p] (excluding 'z') so 'zz' end delimiters never collide across adjacent keys.
+        out = []
+        placeholder_map = {}
+        pos = 0
+        for index, (start, end) in enumerate(selected, 1):
+            out.append(text[pos:start])
+            suffix, number = "", index
+            while number:
+                number, digit = divmod(number - 1, 16)
+                suffix = chr(97 + digit) + suffix
+            token = prefix + suffix + "zz"
+            placeholder_map[token] = text[start:end]
+            out.append(token)
+            pos = end
+        out.append(text[pos:])
+        return "".join(out), placeholder_map, prefix
 
     def _model_numbers(self, text):
         variants = []
@@ -212,7 +241,7 @@ class NumericOutputNormalizer:
         components = sorted(set(digits) | set(scales) | {"ล้าน", "จุด"}, key=len, reverse=True)
         atom = "(?:" + "|".join(map(re.escape, components)) + r"|[0-9])"
 
-        def integer(value):
+        def integer(value, context_check=None):
             value = re.sub(r"\s+", "", value)
             if value.isdigit():
                 return value
@@ -220,7 +249,13 @@ class NumericOutputNormalizer:
             if not tokens or "".join(tokens) != value:
                 raise ValueError("Not a Thai number")
             if all(t in digits for t in tokens):
-                return "".join(digits[t] for t in tokens)
+                vals = [digits[t] for t in tokens]
+                if (len(vals) == 2 and vals[0] != "0"
+                        and int(vals[1]) == int(vals[0]) + 1
+                        and not (context_check and context_check())):
+                    # Thai approximate ranges such as สองสาม ("two or three") are not 23.
+                    raise ValueError("Ambiguous Thai approximate range")
+                return "".join(vals)
             total, group, digit, previous = 0, 0, None, 1000000
             for token in tokens:
                 if token in digits or token.isdigit():
@@ -243,30 +278,51 @@ class NumericOutputNormalizer:
                     raise ValueError("Not a Thai integer")
             return str(total + group + (digit or 0))
 
-        def number(value):
+        def number(value, context_check=None):
             if value.count("จุด") == 1:
                 whole, fraction = value.split("จุด")
                 fraction = re.sub("|".join(map(re.escape, sorted(digits, key=len, reverse=True))), lambda m: digits[m.group()], fraction)
                 fraction = re.sub(r"\s+", "", fraction)
                 if not fraction.isdigit():
                     return value
-                return integer(whole.strip()) + "." + fraction
-            return integer(value)
+                return integer(whole.strip(), context_check=context_check) + "." + fraction
+            return integer(value, context_check=context_check)
+
+        skip_spans = []
 
         def replace(match):
             value = match.group()
             if value in digits or value in scales or value == "ล้าน":
                 return value
+            start, end = match.start(), match.end()
+            if any(start < se and end > ss for ss, se in skip_spans):
+                return value
+            ctx = lambda: bool(re.search(r"(?:รหัส|เลข|หมายเลข)[\s:：#\-–—/]*$", text[max(0, start - 32):start]))
             try:
-                return number(value)
+                return number(value, context_check=ctx)
             except ValueError:
                 return value
 
-        text = re.sub(r"ร้อยละ\s*(" + atom + r"+(?:\s+" + atom + r"+)*)", lambda m: number(m.group(1)) + "%", text)
+        def replace_percent(match):
+            try:
+                return number(match.group(1)) + "%"
+            except ValueError:
+                return match.group(0)
+
+        text = re.sub(r"ร้อยละ\s*(" + atom + r"+(?:\s+" + atom + r"+)*)", replace_percent, text)
+        for m in re.finditer(r"ร้อยละ\s*" + atom + r"+(?:\s+" + atom + r"+)*", text):
+            skip_spans.append((m.start(), m.end()))
         return re.sub(atom + r"+(?:\s+" + atom + r"+)*", replace, text)
 
-    @staticmethod
-    def _literal(value, language):
+    _ID_PREFIX_RE = re.compile(
+        r"(?:\b(?:order|id|code|number|no|account|phone|serial|tracking|ticket|invoice|ref|"
+        r"numéro|nummer|número|номер)\b|รหัส|หมายเลข|เลข|编号|号码|单号|订单号|番号)"
+        r"[\s:：#\-–—./]*$",
+        flags=re.I,
+    )
+
+    @classmethod
+    def _literal(cls, value, language, preceding=""):
         sign = value[0] if value[:1] in ("+", "-") else ""
         if sign:
             value = value[1:]
@@ -275,7 +331,16 @@ class NumericOutputNormalizer:
             grouping = "." if decimal == "," else ","
             value = value.replace(grouping, "").replace(decimal, ".")
         elif "," in value:
-            if re.fullmatch(r"\d{1,3}(?:,\d{3})+", value) and (language in ("en", "zh", "ja", "th") or value.count(",") > 1):
+            if value.count(",") > 1:
+                parts = value.split(",")
+                if re.fullmatch(r"\d{1,3}(?:,\d{3})+", value) or (
+                    all(len(p) >= 3 for p in parts[1:])
+                    and sum(len(p) for p in parts) >= 7
+                    and bool(cls._ID_PREFIX_RE.search(preceding))
+                ):
+                    value = value.replace(",", "")
+                # Preserve comma-separated lists/years such as "1,2,3" or "1999,2000,2001".
+            elif re.fullmatch(r"\d{1,3},\d{3}", value) and language in ("en", "zh", "ja", "th"):
                 value = value.replace(",", "")
             else:
                 value = value.replace(",", ".")
@@ -303,23 +368,27 @@ class NumericOutputNormalizer:
             text = text.replace("−", "-")
             text = "".join(str(unicodedata.decimal(c)) if c.isdecimal() else c for c in text)
             text = self._model_numbers(text)
-            text, protected = self._protect(text)
+            text, placeholder_map, prefix = self._protect(text)
             text = self._digit_runs(text, language)
             if language != "en":
                 text = self._digit_runs(text, "en")
             text = self._cjk(text, language) if language in ("zh", "ja") else self._thai(text) if language == "th" else self._western(text, language)
             if language != "en":
                 text = self._western(text, "en")
-            text = re.sub(r"(?<![A-Za-z0-9_])[-+]?\d+(?:[.,]\d+)*(?![A-Za-z0-9_])", lambda m: self._literal(m.group(), language), text)
+            text = re.sub(
+                r"(?<![A-Za-z0-9_])[-+]?\d+(?:[.,]\d+)*(?![A-Za-z0-9_])",
+                lambda m: self._literal(m.group(), language, text[max(0, m.start() - 32):m.start()]),
+                text,
+            )
             percent = data["percent"][language]
             text = re.sub(r"(?<=\d)\s*" + percent + (r"\b" if language in ("en", "fr", "de", "es", "ru") else ""), "%", text, flags=re.I)
             text = re.sub(r"(?<=\d)\s+%", "%", text)
-            for index, value in enumerate(protected, 1):
-                suffix, number = "", index
-                while number:
-                    number, digit = divmod(number - 1, 26)
-                    suffix = chr(97 + digit) + suffix
-                text = text.replace("zzasrprotected" + suffix + "zz", value)
+            if placeholder_map:
+                text = re.sub(
+                    re.escape(prefix) + r"[a-p]+zz",
+                    lambda m: placeholder_map.get(m.group(0), m.group(0)),
+                    text,
+                )
             core = text.strip().rstrip(".!?。！？").strip()
             if core.isdigit() and len(core) >= 7:
                 text = core

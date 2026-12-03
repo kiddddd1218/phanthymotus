@@ -116,13 +116,22 @@ def _needs_subchunk_retry(reply: dict, detected: str, dur_s: float) -> Tuple[boo
 class WhisperTurboAdapter:
     """Offline multilingual ASR with Whisper's built-in language identification."""
 
-    def __init__(self, model_dir: str, device: str = "gpu", num_threads: int = 2):
+    def __init__(self, model_dir: str, device: str = "gpu", num_threads: int = 2,
+                 silence_peak_thold: Optional[float] = None):
         if device != "gpu":
             raise ValueError("Whisper Turbo Q5 requires the CUDA worker")
+        if silence_peak_thold is not None:
+            if isinstance(silence_peak_thold, bool) or not isinstance(silence_peak_thold, (int, float)):
+                raise ValueError("silence_peak_thold must be a finite float in [0.0, 1.0]")
+            val = float(silence_peak_thold)
+            if not np.isfinite(val) or val < 0.0 or val > 1.0:
+                raise ValueError("silence_peak_thold must be a finite float in [0.0, 1.0]")
+            silence_peak_thold = val
         self._root = Path(model_dir)
         self._model = self._root / "model.bin"
         self._worker = Path(os.environ.get("WHISPER_TURBO_WORKER", DEFAULT_WORKER))
         self._num_threads = int(num_threads)
+        self._silence_peak_thold = silence_peak_thold
         self._lock = threading.RLock()
         self._process = None
         self._read_buf = b""
@@ -312,6 +321,8 @@ class WhisperTurboAdapter:
         if lang_arg in LANGUAGES:
             req_extra["decode_language"] = lang_arg
             req_extra["adapter_language"] = lang_arg
+        if self._silence_peak_thold is not None:
+            req_extra["silence_peak_thold"] = self._silence_peak_thold
 
         with self._lock:
             self._start(timeout=LOAD_TIMEOUT_S)
@@ -344,13 +355,16 @@ class WhisperTurboAdapter:
                             if remaining <= 0.5:
                                 retry_ok = False
                                 break
+                            sub_extra = {
+                                "adapter_language": detected,
+                                "decode_language": detected,
+                                "temperature_inc": t_inc,
+                            }
+                            if self._silence_peak_thold is not None:
+                                sub_extra["silence_peak_thold"] = self._silence_peak_thold
                             sub_reply = self._call_worker(
                                 ch_pcm,
-                                {
-                                    "adapter_language": detected,
-                                    "decode_language": detected,
-                                    "temperature_inc": t_inc,
-                                },
+                                sub_extra,
                                 timeout=remaining,
                             )
                         except Exception as exc:
@@ -358,7 +372,7 @@ class WhisperTurboAdapter:
                             retry_ok = False
                             break
                         part = str(sub_reply.get("raw_text") or "").strip()
-                        if not part:
+                        if not part and not sub_reply.get("silence_skipped"):
                             ch_arr = np.frombuffer(ch_pcm, dtype="<i2").astype(np.float32) / 32768.0
                             ch_rms = float(np.sqrt(np.mean(ch_arr ** 2))) if len(ch_arr) else 0.0
                             if ch_rms >= CHUNK_SPEECH_RMS_THRESHOLD:
