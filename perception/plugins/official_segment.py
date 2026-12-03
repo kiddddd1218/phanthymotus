@@ -97,6 +97,7 @@ class SegmentObservationBuffer:
         live_motion_thresh: float = 0.0,
         skip_stop_flush_if_emitted: bool = False,
         gpu_cadence: Optional[dict] = None,
+        cpu_first_live_ske: bool = False,
     ):
         self.quiet_s = max(0.05, float(quiet_s))
         self.max_s = max(2.0, float(max_s))
@@ -108,6 +109,8 @@ class SegmentObservationBuffer:
         self.live_motion_thresh = max(0.0, float(live_motion_thresh or 0.0))
         self.skip_stop_flush_if_emitted = bool(skip_stop_flush_if_emitted)
         self._gpu_cadence = dict(gpu_cadence) if gpu_cadence else None
+        self._cpu_first_live_ske = bool(cpu_first_live_ske)
+        self._cpu_ske_attempted = False
         self._gpu_fast_mode = False
         self._lock = threading.Lock()
         self._records = deque()
@@ -347,6 +350,7 @@ class SegmentObservationBuffer:
                     self._anchor_bh = 0.0
                     self._max_motion_disp = 0.0
                     self._motion_frames = 0
+                    self._cpu_ske_attempted = False
                 return None
 
             # Progressive live whole-clip emission (full [0..now] trajectory, never clears
@@ -358,9 +362,9 @@ class SegmentObservationBuffer:
             eff_first_fb = float(gcfg.get("first_live_fallback_s", self.first_live_fallback_s)) if gcfg else self.first_live_fallback_s
             eff_min_gap_base = float(gcfg.get("min_flush_gap_s", self.min_flush_gap_s)) if gcfg else self.min_flush_gap_s
             eff_max_unf_base = float(gcfg.get("max_unflushed_s", max_unflushed_s)) if (gcfg and float(max_unflushed_s) > 0.0) else float(max_unflushed_s)
-            min_motion_frames = int(gcfg.get("min_motion_frames", 2)) if gcfg else 2
-            min_first_n = int(gcfg.get("min_first_poses", 4)) if gcfg else 4
-            min_fb_n = int(gcfg.get("min_fallback_poses", 3)) if gcfg else 3
+            min_motion_frames = int(gcfg.get("min_motion_frames", 2)) if gcfg else (1 if self._cpu_first_live_ske else 2)
+            min_first_n = int(gcfg.get("min_first_poses", 4)) if gcfg else (3 if self._cpu_first_live_ske else 4)
+            min_fb_n = int(gcfg.get("min_fallback_poses", 3)) if gcfg else (2 if self._cpu_first_live_ske else 3)
             if (
                 eff_first_s > 0.0
                 and self._emitted_for_segment == 0
@@ -394,24 +398,40 @@ class SegmentObservationBuffer:
                         self._last_emitted_obs_seq = seq
                         self._last_emitted_was_quiet = False
                         self._last_flush_mono = float(now_mono)
-                        return snap, "live_segment", gen, seq
+                        if not gcfg and self._cpu_first_live_ske and not self._cpu_ske_attempted:
+                            self._cpu_ske_attempted = True
+                            first_trig = "live_segment_ske"
+                        else:
+                            first_trig = "live_segment"
+                        return snap, first_trig, gen, seq
 
-            # Slow CPU pose safety-net emission for 1-2 frame clips under heavy CPU starvation.
-            if self._emitted_for_segment == 0 and n >= 1 and self._ewma_pose_ms >= 420.0:
+            # Slow CPU pose safety-net emission for 1-2 frame clips under heavy CPU starvation;
+            # obeys the same retry cooldown and single-shot skeleton attempt guard so eligible
+            # retries upgrade to full multimodal inference instead of looping skeleton-only.
+            slow_retry_cool = 0.12 if gcfg else min(0.25, max(0.15, eff_min_gap_base * 0.15))
+            slow_gap_ok = (
+                self._last_flush_done_mono <= 0.0
+                or (float(now_mono) - self._last_flush_done_mono) >= slow_retry_cool
+            )
+            if (
+                self._emitted_for_segment == 0
+                and slow_gap_ok
+                and (
+                    (n >= 1 and self._ewma_pose_ms >= 420.0)
+                    or (n >= 2 and self._ewma_pose_ms >= 380.0)
+                )
+            ):
                 snap = list(self._records)
                 self._emitted_for_segment += 1
                 self._last_emitted_obs_seq = seq
                 self._last_emitted_was_quiet = False
                 self._last_flush_mono = float(now_mono)
-                return snap, "live_segment_ske", gen, seq
-
-            if self._emitted_for_segment == 0 and n >= 2 and self._ewma_pose_ms >= 380.0:
-                snap = list(self._records)
-                self._emitted_for_segment += 1
-                self._last_emitted_obs_seq = seq
-                self._last_emitted_was_quiet = False
-                self._last_flush_mono = float(now_mono)
-                return snap, "live_segment_ske", gen, seq
+                if not gcfg and not self._cpu_ske_attempted:
+                    self._cpu_ske_attempted = True
+                    slow_trig = "live_segment_ske"
+                else:
+                    slow_trig = "live_segment"
+                return snap, slow_trig, gen, seq
 
             ref_mono = self._last_flush_mono if self._last_flush_mono > 0.0 else self._first_ingress_mono
             min_new = 2 if (eff_first_s > 0.0 and self._emitted_for_segment > 0) else 1
@@ -464,6 +484,7 @@ class SegmentObservationBuffer:
             self._anchor_bh = 0.0
             self._max_motion_disp = 0.0
             self._motion_frames = 0
+            self._cpu_ske_attempted = False
 
 
 def _extended_wrists(kp: np.ndarray, width: int, height: int, extension: float = 0.35) -> list:
@@ -648,8 +669,8 @@ def fuse_calibrated_router(
 ) -> np.ndarray:
     """10-DOF OOF-calibrated conditional Product-of-Experts router."""
     theta = np.asarray(router_cfg["theta"], dtype=np.float64)
-    if theta.shape != (10,):
-        raise ActionBackendError("router theta must have 10 scalars; got %r" % (theta.shape,))
+    if theta.shape != (10,) or not np.isfinite(theta).all():
+        raise ActionBackendError("router theta must have 10 finite scalars; got %r" % (theta.shape,))
     mode = str(router_cfg.get("mode", "poe_gate"))
     low_hi = float(router_cfg.get("low_fps_hi", 16.0))
     low_lo = float(router_cfg.get("low_fps_lo", 4.0))
@@ -677,10 +698,82 @@ def fuse_calibrated_router(
         log_f = (1.0 - w_rgb) * np.log(np.clip(pb, 1e-7, 1.0)) + w_rgb * np.log(np.clip(pr, 1e-7, 1.0))
         log_f -= log_f.max()
         out = np.exp(log_f)
-        return (out / out.sum()).astype(np.float32)
+        s = float(out.sum())
+        if not np.isfinite(out).all() or s <= 0.0:
+            raise ActionBackendError("calibrated router produced non-finite probabilities")
+        return (out / s).astype(np.float32)
 
     out = (1.0 - w_rgb) * pb + w_rgb * pr
-    return (out / out.sum()).astype(np.float32)
+    s = float(out.sum())
+    if not np.isfinite(out).all() or s <= 0.0:
+        raise ActionBackendError("calibrated router produced non-finite probabilities")
+    return (out / s).astype(np.float32)
+
+
+def _validate_split_router_cfg(split_cfg: dict) -> dict:
+    if not isinstance(split_cfg, dict) or split_cfg.get("mode") != "v12_split_poe":
+        raise ActionBackendError("invalid split router config mode")
+    for k in ("inv_tb", "inv_tr", "g_sharp_r", "g_sharp_b", "g_other"):
+        if k in split_cfg:
+            v = float(split_cfg[k])
+            if not math.isfinite(v):
+                raise ActionBackendError("split router parameter %r is non-finite" % (k,))
+    group_classes = split_cfg.get("group_classes_0")
+    group_logits = split_cfg.get("group_logits")
+    if not isinstance(group_classes, dict) or not isinstance(group_logits, dict):
+        raise ActionBackendError("split router missing group_classes_0 or group_logits")
+    seen = set()
+    for key, cls_list in group_classes.items():
+        if not cls_list:
+            continue
+        if key not in group_logits or not math.isfinite(float(group_logits[key])):
+            raise ActionBackendError("split router missing or non-finite group_logits[%r]" % (key,))
+        for cid0 in cls_list:
+            idx = int(cid0)
+            if idx < 0 or idx >= 126:
+                raise ActionBackendError("split router class index out of range: %r" % (idx,))
+            if idx in seen:
+                raise ActionBackendError("split router overlapping class index: %d" % (idx,))
+            seen.add(idx)
+    return split_cfg
+
+
+def fuse_v12_split_router(
+    body_probs: np.ndarray,
+    rgb_probs: np.ndarray,
+    split_cfg: dict,
+) -> np.ndarray:
+    """v12 split-group PoE router separating Kitchen-3, House-13, Finger-8, CTP-8, RoCoG-5."""
+    _validate_split_router_cfg(split_cfg)
+    inv_tb = float(np.clip(float(split_cfg.get("inv_tb", 1.15)), 0.35, 3.5))
+    inv_tr = float(np.clip(float(split_cfg.get("inv_tr", 1.15)), 0.35, 3.5))
+    g_sr = float(split_cfg.get("g_sharp_r", 0.0))
+    g_sb = float(split_cfg.get("g_sharp_b", 0.0))
+
+    pb = _temp_scale_probs(body_probs, inv_tb)
+    pr = _temp_scale_probs(rgb_probs, inv_tr)
+    sharp_b = 1.0 - _norm_entropy(pb)
+    sharp_r = 1.0 - _norm_entropy(pr)
+
+    base = np.full(126, float(split_cfg.get("g_other", -3.178)), dtype=np.float64)
+    group_classes = split_cfg["group_classes_0"]
+    group_logits = split_cfg["group_logits"]
+    for key, cls_list in group_classes.items():
+        if not cls_list:
+            continue
+        logit_v = float(group_logits[key])
+        for cid0 in cls_list:
+            base[int(cid0)] = logit_v
+
+    dyn = base + g_sr * sharp_r - g_sb * sharp_b
+    w_rgb = 1.0 / (1.0 + np.exp(-np.clip(dyn, -8.0, 8.0)))
+    log_f = (1.0 - w_rgb) * np.log(np.clip(pb, 1e-7, 1.0)) + w_rgb * np.log(np.clip(pr, 1e-7, 1.0))
+    log_f -= log_f.max()
+    out = np.exp(log_f)
+    s = float(out.sum())
+    if not np.isfinite(out).all() or s <= 0.0:
+        raise ActionBackendError("split router produced non-finite probabilities")
+    return (out / s).astype(np.float32)
 
 
 def _read_onnx_metadata_props(path: Path) -> dict:
@@ -865,9 +958,14 @@ class OfficialSegmentMultimodalBackend:
         *,
         rgb_engine: Optional[_RgbOnnxEngine] = None,
         router_cfg: Optional[dict] = None,
+        split_router_cfg: Optional[dict] = None,
         use_tensorrt: bool = False,
         serialize_trt_loads: bool = True,
         onnx_session_cache=None,
+        none_min_prob: float = 0.0,
+        none_max_alt_prob: float = 1.0,
+        none_min_alt_prob: float = 0.0,
+        none_min_span_s: float = 0.0,
     ):
         self.action_backend = action_backend
         self.labels = canonical_labels()
@@ -875,6 +973,15 @@ class OfficialSegmentMultimodalBackend:
         self._rgb_engine_injected = rgb_engine is not None
         self._cpu_lock = threading.Lock()
         self.router_cfg = router_cfg
+        self._split_router_cfg = (
+            _validate_split_router_cfg(dict(split_router_cfg))
+            if isinstance(split_router_cfg, dict)
+            else None
+        )
+        self._none_min_prob = max(0.0, float(none_min_prob or 0.0))
+        self._none_max_alt_prob = max(0.0, float(none_max_alt_prob if none_max_alt_prob is not None else 1.0))
+        self._none_min_alt_prob = max(0.0, float(none_min_alt_prob or 0.0))
+        self._none_min_span_s = max(0.0, float(none_min_span_s or 0.0))
         self.last_error: Optional[str] = None
         self._onnx_session_cache = onnx_session_cache
         self._use_tensorrt = bool(use_tensorrt)
@@ -900,6 +1007,31 @@ class OfficialSegmentMultimodalBackend:
                 receipt = json.loads(rpath.read_text(encoding="utf-8"))
                 if receipt.get("fit_split") != "train":
                     raise ActionBackendError("multimodal router must be fitted strictly on train OOF")
+                if receipt.get("format") != "darvin-poe-router-v1":
+                    raise ActionBackendError("multimodal router receipt format mismatch")
+                eng_sha = (manifest.get("engine") or {}).get("sha256")
+                if not receipt.get("body_engine_sha256") or not receipt.get("rgb_engine_sha256"):
+                    raise ActionBackendError("multimodal router receipt missing required engine digests")
+                if eng_sha and receipt["body_engine_sha256"] != eng_sha:
+                    raise ActionBackendError("multimodal router receipt body_engine_sha256 mismatch")
+                if receipt["rgb_engine_sha256"] != self._rgb_spec["sha256"]:
+                    raise ActionBackendError("multimodal router receipt rgb_engine_sha256 mismatch")
+                if not receipt.get("mode") or str(receipt["mode"]) != str(self.router_cfg.get("mode", "poe_gate")):
+                    raise ActionBackendError("multimodal router receipt mode missing or differs from artifact.json")
+                if receipt.get("theta") is None or "theta" not in self.router_cfg:
+                    raise ActionBackendError("multimodal router receipt missing required theta")
+                r_th = np.asarray(receipt["theta"], dtype=np.float64)
+                m_th = np.asarray(self.router_cfg["theta"], dtype=np.float64)
+                if r_th.shape != m_th.shape or not np.isfinite(r_th).all() or not np.allclose(r_th, m_th, rtol=0.0, atol=1e-6):
+                    raise ActionBackendError("multimodal router receipt theta differs from artifact.json")
+                cal_splits = receipt.get("calibration_splits") or []
+                excl_splits = receipt.get("excluded_splits") or []
+                if set(str(s) for s in cal_splits) & set(str(s) for s in excl_splits):
+                    raise ActionBackendError("multimodal router receipt has overlapping calibration and excluded splits")
+                if self._split_router_cfg is None:
+                    sr = receipt.get("v12_split_router")
+                    if isinstance(sr, dict) and sr.get("mode") == "v12_split_poe":
+                        self._split_router_cfg = _validate_split_router_cfg(sr)
             self._rgb_path = rgb_path
         else:
             self._rgb_path = None
@@ -1164,7 +1296,11 @@ class OfficialSegmentMultimodalBackend:
                     rgb_probs = _softmax_1d(rgb_logits)
                     span_s = float(times[-1] - times[0]) if len(times) > 1 else 0.0
                     obs_fps = (len(times) - 1) / span_s if span_s > 1e-3 else 12.0
-                    if self.router_cfg is not None and "theta" in self.router_cfg:
+                    if self._split_router_cfg is not None:
+                        final_probs = fuse_v12_split_router(
+                            body_probs, rgb_probs, self._split_router_cfg
+                        )
+                    elif self.router_cfg is not None and "theta" in self.router_cfg:
                         final_probs = fuse_calibrated_router(
                             body_probs, rgb_probs, self.router_cfg, observation_fps=obs_fps
                         )
@@ -1176,7 +1312,38 @@ class OfficialSegmentMultimodalBackend:
             if trt_bundle is not None:
                 trt_bundle.release()
 
-        best_idx = int(final_probs.argmax())
+        if not np.isfinite(final_probs).all() or float(final_probs.sum()) <= 0.0:
+            raise ActionBackendError("segment classifier produced non-finite probabilities")
+        # Compute exact in-window usable pose count & unrounded span matching causal_blob(..., 30.0).
+        win_cutoff = float(times[-1]) - 30.0
+        in_win_times = [float(t) for t in times if float(t) >= win_cutoff]
+        obs_count = len(in_win_times)
+        obs_span_s = float(in_win_times[-1] - in_win_times[0]) if obs_count >= 2 else 0.0
+        raw_best_idx = int(final_probs.argmax())
+        raw_is_none = (raw_best_idx == 37)
+        raw_none_prob = float(final_probs[37])
+        best_idx = raw_best_idx
+        none_suppressed = False
+        if best_idx == 37 and self._none_min_prob > 0.0:
+            real_probs = final_probs.copy()
+            real_probs[37] = -1.0
+            best_real_idx = int(real_probs.argmax())
+            best_real_prob = float(final_probs[best_real_idx])
+            confident_none = (
+                raw_none_prob >= self._none_min_prob
+                and best_real_prob < self._none_max_alt_prob
+            )
+            # Require >=2 in-window observations and maturity (>= none_min_span_s) BEFORE
+            # evaluating confidence relabeling, preserve confident 'none', and require a
+            # credible active alternative (>= none_min_alt_prob).
+            if (
+                not confident_none
+                and obs_count >= 2
+                and best_real_prob >= self._none_min_alt_prob
+                and obs_span_s >= self._none_min_span_s
+            ):
+                best_idx = best_real_idx
+                none_suppressed = True
         best_score = float(final_probs[best_idx])
         if trigger in ("contended_safety_ske", "contended_safety_mm"):
             best_score *= 0.45
@@ -1214,9 +1381,13 @@ class OfficialSegmentMultimodalBackend:
                 "action_runtime": action_runtime,
                 "rgb_runtime": rgb_runtime,
                 "trigger": trigger,
-                "observations": len(times),
+                "observations": obs_count,
+                "obs_span_s": obs_span_s,
                 "rgb_used": used_rgb,
                 "best_official_id": row["official_id"],
                 "best_score": round(best_score, 4),
+                "raw_is_none": raw_is_none,
+                "raw_none_score": round(raw_none_prob, 4),
+                "none_suppressed": none_suppressed,
             },
         }

@@ -286,22 +286,34 @@ plugins:
     activity_interval_s: 0.35
     activity_mode: segment
     activity_segment_pause_s: 0.25
-    activity_first_live_s: 1.50
-    activity_first_live_fallback_s: 2.20
-    activity_max_unflushed_s: 2.50
-    activity_min_flush_gap_s: 1.60
+    activity_first_live_s: 0.55
+    activity_first_live_fallback_s: 0.80
+    activity_max_unflushed_s: 1.80
+    activity_min_flush_gap_s: 1.15
     activity_live_motion_thresh: 0.08
-    activity_suppress_early_none_s: 1.85
+    activity_suppress_early_none_s: 1.40
     activity_skip_stop_flush_if_emitted: true
-    # v11 Fix #1: compile action126.onnx + rgb126.onnx once into shared /dev/shm TensorRT
-    # engines (isolated builder subprocess -> 0 builder RAM retained; shared CUDA context &
-    # _SHARED_TRT_SCRATCH with yolo26s-pose.engine; 100% automatic fallback to CPU ORT above).
+    # v12 Darvin log runtime fixes:
+    # 1) Fast skeleton-only Flush #1 on CPU fallback (attempted once; retries use full MM)
+    #    prevents short-clip zero-action misses; Flush #2+ and TRT GPU run full multimodal.
+    # 2) Mature carry (T_mat=1.40s on usable pose span, >=0.75s on Flush #2+, clears on mature
+    #    'none' and idle generation resets) prevents early prefixes from dominating votes.
+    # 3) Weak-'none' guard relabels mature weak 'none' ONLY when a credible real action (>=0.05)
+    #    exists; early static prefixes stay withheld for fast retry and keep stop_flush eligible.
+    activity_cpu_first_live_ske: true
+    activity_carry_min_span_s: 1.40
+    activity_none_min_prob: 0.92
+    activity_none_max_alt_prob: 0.08
+    activity_none_min_alt_prob: 0.05
+    activity_none_min_span_s: 1.40
+    # Compile action126.onnx + rgb126.onnx once into shared /dev/shm TensorRT engines
+    # (960/512 MiB fail-closed admission, 64 MiB workspace, shared CUDA scratch, CPU fallback).
     activity_use_tensorrt: true
     activity_gpu_first_live_s: 0.55
     activity_gpu_first_live_fallback_s: 0.85
     activity_gpu_max_unflushed_s: 0.95
     activity_gpu_min_flush_gap_s: 0.65
-    activity_gpu_suppress_early_none_s: 0.90
+    activity_gpu_suppress_early_none_s: 1.40
     activity_gpu_rgb_interval_s: 0.20
     enabled: true
     namespace: ""       # auto-detect from hostname if empty

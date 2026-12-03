@@ -388,6 +388,9 @@ class _PoseNode(Node):
                  activity_max_unflushed_s: float = 5.5,
                  activity_skip_stop_flush_if_emitted: bool = False,
                  activity_gpu_cadence: Optional[dict] = None,
+                 activity_cpu_first_live_ske: bool = False,
+                 activity_carry_min_span_s: float = 0.0,
+                 activity_none_min_span_s: float = 0.0,
                  segment_backend=None,
                  gesture_tracker: Optional[GestureEventTracker] = None,
                  publish_gesture_events: bool = True,
@@ -432,8 +435,15 @@ class _PoseNode(Node):
         self._activity_max_unflushed_s = max(0.0, float(activity_max_unflushed_s or 0.0))
         self._activity_skip_stop_flush_if_emitted = bool(activity_skip_stop_flush_if_emitted)
         self._activity_gpu_cadence = dict(activity_gpu_cadence) if activity_gpu_cadence else None
+        self._activity_cpu_first_live_ske = bool(activity_cpu_first_live_ske)
+        self._activity_carry_min_span_s = max(0.0, float(activity_carry_min_span_s or 0.0))
+        self._activity_none_min_span_s = max(0.0, float(activity_none_min_span_s or 0.0))
         self._segment_backend = segment_backend
         self._segment_count = 0
+        self._last_segment_activity = None
+        self._last_segment_carry_gen = None
+        self._published_in_gen = 0
+        self._published_gen = None
         self._pub_lock = threading.Lock()
         self._seg_lock = threading.Lock()
         self._seg_event = threading.Event()
@@ -458,6 +468,7 @@ class _PoseNode(Node):
                 live_motion_thresh=self._activity_live_motion_thresh,
                 skip_stop_flush_if_emitted=self._activity_skip_stop_flush_if_emitted,
                 gpu_cadence=self._activity_gpu_cadence,
+                cpu_first_live_ske=self._activity_cpu_first_live_ske,
             )
             if getattr(self._segment_backend, "is_gpu_accelerated", False):
                 self._segment_buffer.set_gpu_fast_mode(True)
@@ -631,6 +642,9 @@ class _PoseNode(Node):
             if seg_buf is not None:
                 seg_buf.reset()
             self._last_segment_activity = None
+            self._last_segment_carry_gen = None
+            self._published_in_gen = 0
+            self._published_gen = None
             self._last_primary_track_id = 1
             self._last_posture = None
             self._last_posture_conf = 0.0
@@ -853,30 +867,52 @@ class _PoseNode(Node):
                 )
             return
         act = result.get("activity") or {}
+        ev_raw = result.get("evidence") or {}
+        obs_count = int(ev_raw.get("observations", len(records)))
+        obs_span_s = float(ev_raw.get("obs_span_s", 0.0) or 0.0)
         if len(records) >= 2:
-            span_s = max(
+            legacy_span_s = max(
                 float(records[-1][0] - records[0][0]),
                 float(records[-1][1] - records[0][1]),
             )
         else:
-            span_s = 0.0
+            legacy_span_s = 0.0
         # Suppress early prefix `'none'` (ID 38) verdicts caused by static standing lead-ins
-        # before the actor starts moving; genuine `'none'` clips emit cleanly once wall/clip
-        # span >= suppress_early_none_s (or at `quiet_confirm` / `stop_flush` / >= 0.90 conf).
+        # before the actor starts moving. When v12 guards are configured, measure usable pose
+        # span strictly (`0.0` if <2 usable poses) and check original `raw_is_none`; when
+        # disabled, preserve legacy span and discounted-score checks unchanged.
         is_none = (act.get("official_id") == 38 or act.get("name") == "none")
-        ev_rt = (result.get("evidence") or {}).get("action_runtime", "onnx_cpu")
+        orig_is_none = is_none or bool(ev_raw.get("raw_is_none", False))
+        raw_none_score = float(ev_raw.get("raw_none_score", act.get("score", 0.0) or 0.0) or 0.0)
+        ev_rt = ev_raw.get("action_runtime", "onnx_cpu")
         eff_suppress_s = (
             float((self._activity_gpu_cadence or {}).get("suppress_early_none_s", self._activity_suppress_early_none_s))
             if ev_rt == "tensorrt_gpu"
             else self._activity_suppress_early_none_s
         )
-        if (
-            eff_suppress_s > 0.0
-            and trigger in ("live_segment", "live_segment_ske")
-            and is_none
-            and span_s < eff_suppress_s
-            and float(act.get("score", 0.0) or 0.0) < 0.90
-        ):
+        none_min_span_s = float(getattr(self, "_activity_none_min_span_s", 0.0) or 0.0)
+        v12_none_guard = (
+            none_min_span_s > 0.0
+            or float(getattr(self._segment_backend, "_none_min_prob", 0.0) or 0.0) > 0.0
+        )
+        if v12_none_guard:
+            early_span = obs_span_s if obs_count >= 2 else 0.0
+            should_suppress_early_none = (
+                eff_suppress_s > 0.0
+                and trigger in ("live_segment", "live_segment_ske")
+                and orig_is_none
+                and early_span < eff_suppress_s
+                and ((not is_none) or raw_none_score < 0.90 or early_span < none_min_span_s)
+            )
+        else:
+            should_suppress_early_none = (
+                eff_suppress_s > 0.0
+                and trigger in ("live_segment", "live_segment_ske")
+                and is_none
+                and legacy_span_s < eff_suppress_s
+                and float(act.get("score", 0.0) or 0.0) < 0.90
+            )
+        if should_suppress_early_none:
             if seg_buf is not None:
                 seg_buf.note_flush_done(
                     done_mono,
@@ -932,8 +968,38 @@ class _PoseNode(Node):
                     obs_count=len(records),
                     obs_seq=obs_seq,
                 )
-            if trigger not in ("live_segment", "live_segment_ske") and not is_none:
+            carry_min_s = float(getattr(self, "_activity_carry_min_span_s", 0.0) or 0.0)
+            cur_gen = seg_buf.generation if seg_buf is not None else seg_gen
+            if getattr(self, "_published_gen", None) != cur_gen:
+                self._published_gen = cur_gen
+                self._published_in_gen = 0
+            if act:
+                self._published_in_gen += 1
+            if carry_min_s > 0.0:
+                # v12 mature carry: measure maturity strictly across in-window usable poses;
+                # clear stale carried activity only on a published mature 'none' (preserve carry
+                # on score-filtered abstention act={}), carry mature non-'none' (or Flush #2+
+                # published verdicts once obs_span_s >= 0.75s so Flush #2+ wins ties).
+                if act and obs_count >= 2 and obs_span_s >= carry_min_s:
+                    if is_none:
+                        self._last_segment_activity = None
+                        self._last_segment_carry_gen = None
+                    else:
+                        self._last_segment_activity = result.get("activity")
+                        self._last_segment_carry_gen = cur_gen
+                elif (
+                    act
+                    and trigger not in ("live_segment", "live_segment_ske")
+                    and self._published_in_gen >= 2
+                    and not is_none
+                    and obs_count >= 2
+                    and obs_span_s >= 0.75
+                ):
+                    self._last_segment_activity = result.get("activity")
+                    self._last_segment_carry_gen = cur_gen
+            elif act and trigger not in ("live_segment", "live_segment_ske") and not is_none:
                 self._last_segment_activity = result.get("activity")
+                self._last_segment_carry_gen = cur_gen
             self._last_prediction = evidence
             self._segment_count += 1
             self._last_actions = {
@@ -969,6 +1035,9 @@ class _PoseNode(Node):
                 self._last_prediction = {}
                 self._last_actions = {}
                 self._last_segment_activity = None
+                self._last_segment_carry_gen = None
+                self._published_in_gen = 0
+                self._published_gen = None
                 self._last_rgb_patch_mono = 0.0
                 self._rgb_patch_count = 0
         self._processed_capture_time, self._processed_capture_clock = timestamp, clock
@@ -1024,6 +1093,11 @@ class _PoseNode(Node):
             elif self._segment_backend is None and track.activity is not None:
                 verdict["activity"] = track.activity
             if self._segment_backend is not None:
+                seg_buf = getattr(self, "_segment_buffer", None)
+                carry_gen = getattr(self, "_last_segment_carry_gen", None)
+                if seg_buf is not None and carry_gen is not None and seg_buf.generation != carry_gen:
+                    self._last_segment_activity = None
+                    self._last_segment_carry_gen = None
                 verdict["activity"] = getattr(self, "_last_segment_activity", None)
             # Hysteresis, per person, per channel. Every threshold here is a
             # cliff and at the boundaries the raw answer flips on every frame —
@@ -1515,6 +1589,18 @@ class PosePerceptionPlugin:
             plugin_cfg.get("activity_max_unflushed_s", 5.5) or 0.0))
         self._activity_skip_stop_flush_if_emitted = bool(
             plugin_cfg.get("activity_skip_stop_flush_if_emitted", False))
+        self._activity_cpu_first_live_ske = bool(
+            plugin_cfg.get("activity_cpu_first_live_ske", False))
+        self._activity_carry_min_span_s = max(0.0, float(
+            plugin_cfg.get("activity_carry_min_span_s", 0.0) or 0.0))
+        self._activity_none_min_prob = max(0.0, float(
+            plugin_cfg.get("activity_none_min_prob", 0.0) or 0.0))
+        self._activity_none_max_alt_prob = max(0.0, float(
+            plugin_cfg["activity_none_max_alt_prob"] if "activity_none_max_alt_prob" in plugin_cfg else 1.0))
+        self._activity_none_min_alt_prob = max(0.0, float(
+            plugin_cfg.get("activity_none_min_alt_prob", 0.0) or 0.0))
+        self._activity_none_min_span_s = max(0.0, float(
+            plugin_cfg.get("activity_none_min_span_s", 0.0) or 0.0))
         self._activity_use_tensorrt = bool(
             plugin_cfg.get("activity_use_tensorrt", False))
         self._activity_gpu_cadence = {
@@ -1618,6 +1704,18 @@ class PosePerceptionPlugin:
                 "activity_max_unflushed_s", self._activity_max_unflushed_s) or 0.0)),
             "activity_skip_stop_flush_if_emitted": bool(icfg.get(
                 "activity_skip_stop_flush_if_emitted", self._activity_skip_stop_flush_if_emitted)),
+            "activity_cpu_first_live_ske": bool(icfg.get(
+                "activity_cpu_first_live_ske", self._activity_cpu_first_live_ske)),
+            "activity_carry_min_span_s": max(0.0, float(icfg.get(
+                "activity_carry_min_span_s", self._activity_carry_min_span_s) or 0.0)),
+            "activity_none_min_prob": max(0.0, float(
+                icfg["activity_none_min_prob"] if "activity_none_min_prob" in icfg else self._activity_none_min_prob)),
+            "activity_none_max_alt_prob": max(0.0, float(
+                icfg["activity_none_max_alt_prob"] if "activity_none_max_alt_prob" in icfg else self._activity_none_max_alt_prob)),
+            "activity_none_min_alt_prob": max(0.0, float(
+                icfg["activity_none_min_alt_prob"] if "activity_none_min_alt_prob" in icfg else self._activity_none_min_alt_prob)),
+            "activity_none_min_span_s": max(0.0, float(icfg.get(
+                "activity_none_min_span_s", self._activity_none_min_span_s) or 0.0)),
             "activity_use_tensorrt": bool(icfg.get(
                 "activity_use_tensorrt", self._activity_use_tensorrt)),
             "activity_gpu_cadence": dict(self._activity_gpu_cadence),
@@ -2181,6 +2279,10 @@ class PosePerceptionPlugin:
                     use_tensorrt=merged["activity_use_tensorrt"],
                     serialize_trt_loads=bool(self._plugin_cfg.get("serialize_engine_loads", True)),
                     onnx_session_cache=self._official_onnx_sessions,
+                    none_min_prob=merged["activity_none_min_prob"],
+                    none_max_alt_prob=merged["activity_none_max_alt_prob"],
+                    none_min_alt_prob=merged["activity_none_min_alt_prob"],
+                    none_min_span_s=merged["activity_none_min_span_s"],
                 )
                 if segment_backend.has_rgb and not segment_backend.is_gpu_accelerated:
                     segment_backend._ensure_rgb_engine()
@@ -2206,6 +2308,9 @@ class PosePerceptionPlugin:
                 activity_max_unflushed_s=merged["activity_max_unflushed_s"],
                 activity_skip_stop_flush_if_emitted=merged["activity_skip_stop_flush_if_emitted"],
                 activity_gpu_cadence=merged["activity_gpu_cadence"],
+                activity_cpu_first_live_ske=merged["activity_cpu_first_live_ske"],
+                activity_carry_min_span_s=merged["activity_carry_min_span_s"],
+                activity_none_min_span_s=merged["activity_none_min_span_s"],
                 segment_backend=segment_backend,
                 gesture_tracker=self._gesture_tracker_for(merged),
                 publish_gesture_events=merged["publish_gesture_events"],
@@ -2851,6 +2956,20 @@ class PosePerceptionPlugin:
             self._activity_max_unflushed_s = max(0.0, float(cfg["activity_max_unflushed_s"]))
         if "activity_skip_stop_flush_if_emitted" in cfg:
             self._activity_skip_stop_flush_if_emitted = bool(cfg["activity_skip_stop_flush_if_emitted"])
+        if "activity_cpu_first_live_ske" in cfg:
+            self._activity_cpu_first_live_ske = bool(cfg["activity_cpu_first_live_ske"])
+        if "activity_carry_min_span_s" in cfg:
+            self._activity_carry_min_span_s = max(0.0, float(cfg["activity_carry_min_span_s"]))
+        if "activity_none_min_prob" in cfg:
+            self._activity_none_min_prob = max(0.0, float(cfg["activity_none_min_prob"]))
+        if "activity_none_max_alt_prob" in cfg:
+            self._activity_none_max_alt_prob = max(0.0, float(cfg["activity_none_max_alt_prob"]))
+        if "activity_none_min_alt_prob" in cfg:
+            self._activity_none_min_alt_prob = max(0.0, float(cfg["activity_none_min_alt_prob"]))
+        if "activity_none_min_span_s" in cfg:
+            self._activity_none_min_span_s = max(0.0, float(cfg["activity_none_min_span_s"]))
+        if "activity_use_tensorrt" in cfg:
+            self._activity_use_tensorrt = bool(cfg["activity_use_tensorrt"])
         for key in _THRESHOLD_KEYS:
             if key in cfg:
                 self._plugin_cfg[key] = cfg[key]

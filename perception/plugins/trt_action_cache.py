@@ -2,7 +2,8 @@
 
 Design invariants (audited for 10-container Jetson Orin 8GB `--runtime nvidia --ipc=host`):
 - Fail-closed memory admission via `pose_engine_load_slot(..., min_available_mib=...)` for BOTH
-  cold build (1280 MiB floor, winner only) and cached deserialization (768 MiB floor).
+  cold build (960 MiB floor, winner only, 64 MiB workspace) and cached deserialization (512 MiB floor,
+  re-checked before RGB allocation).
 - Isolated process-group (`start_new_session=True`) subprocesses with explicit SIGTERM->SIGKILL
   reap on timeout so zero `trtexec` grandchildren can outlive locks and Linux reclaims 100% of
   builder memory immediately on exit.
@@ -30,16 +31,21 @@ from typing import Optional
 
 import numpy as np
 
-from utils.runtime_profile import PoseEngineAdmissionError, pose_engine_load_slot, release_idle_heap
+from utils.runtime_profile import (
+    PoseEngineAdmissionError,
+    host_available_mib,
+    pose_engine_load_slot,
+    release_idle_heap,
+)
 
 log = logging.getLogger(__name__)
 
 DEFAULT_CACHE_DIR = "/dev/shm/phanthymotus_trt_cache"
-VERIFY_REV = "v2"
+VERIFY_REV = "v3_ws64"
 FAILED_TTL_S = 300.0
-ADMISSION_RETRY_S = 30.0
-BUILD_MIN_AVAIL_MIB = 1280
-LOAD_MIN_AVAIL_MIB = 768
+ADMISSION_RETRY_S = 20.0
+BUILD_MIN_AVAIL_MIB = 960
+LOAD_MIN_AVAIL_MIB = 512
 END_TO_END_DEADLINE_S = 240.0
 TEARDOWN_RESERVE_S = 8.0
 
@@ -358,11 +364,15 @@ def _build_plan_with_trtexec(
         )
         if rc == 0 and engine_tmp.is_file() and engine_tmp.stat().st_size > 1024:
             return True, "trtexec"
+        if rc == -2:
+            return False, "unreaped"
+        if rc < -2 or rc >= 128:
+            return False, "signal_killed:%d" % rc
         tail = (err or out)[-600:]
     return False, f"trtexec failed: {tail}"
 
 
-def _build_plan_with_python_trt(onnx_path: Path, engine_tmp: Path, *, fp16: bool, workspace_mib: int = 128) -> tuple:
+def _build_plan_with_python_trt(onnx_path: Path, engine_tmp: Path, *, fp16: bool, workspace_mib: int = 64) -> tuple:
     try:
         import tensorrt as trt
     except Exception as error:
@@ -414,7 +424,7 @@ def _compute_cpu_reference(role: str, onnx_path: Path, taxonomy_hash: str, norma
 def build_and_verify_trt_engine(
     *, role: str, onnx_path: Path, onnx_sha256: str, taxonomy_hash: str, normalization: str,
     expected_shape: tuple, engine_out: Path, failed_out: Path, prefer_fp16: bool = True,
-    workspace_mib: int = 128, deadline_s: float = 160.0,
+    workspace_mib: int = 64, deadline_s: float = 160.0,
 ) -> dict:
     """Build + parity-verify one TensorRT engine (runs inside an isolated subprocess)."""
     t0 = time.monotonic()
@@ -440,11 +450,15 @@ def build_and_verify_trt_engine(
     probes = _deterministic_probes(role, expected_shape)
     from utils.tensorrt_runtime import TensorRTEngine
     attempts = []
+    signal_killed = False
+    unreaped = False
     precisions = (True, False) if prefer_fp16 else (False,)
     tmp_path = engine_out.with_suffix(".engine.tmp.%d" % os.getpid())
     try:
         ref_logits = _compute_cpu_reference(role, onnx_snap, taxonomy_hash, normalization, probes)
         for use_fp16 in precisions:
+            if signal_killed or unreaped:
+                break
             prec_name = "fp16" if use_fp16 else "fp32"
             for builder_kind in ("trtexec", "python_trt"):
                 rem = deadline - time.monotonic() - TEARDOWN_RESERVE_S
@@ -463,6 +477,14 @@ def build_and_verify_trt_engine(
                         onnx_snap, tmp_path, fp16=use_fp16, workspace_mib=workspace_mib
                     )
                 if not ok_b:
+                    if str(method) == "unreaped":
+                        attempts.append({"precision": prec_name, "builder": builder_kind, "stage": "unreaped", "error": method})
+                        unreaped = True
+                        break
+                    if str(method).startswith("signal_killed:"):
+                        attempts.append({"precision": prec_name, "builder": builder_kind, "stage": "signal_killed", "error": method})
+                        signal_killed = True
+                        break
                     st_name = "deadline" if "deadline" in str(method) or "timeout" in str(method) else "build"
                     attempts.append({"precision": prec_name, "builder": builder_kind, "stage": st_name, "error": method})
                     continue
@@ -536,9 +558,10 @@ def build_and_verify_trt_engine(
                 except OSError:
                     pass
 
-    all_deadline = bool(attempts) and all(a.get("stage") == "deadline" for a in attempts)
+    all_deadline = (not signal_killed) and (not unreaped) and bool(attempts) and all(a.get("stage") == "deadline" for a in attempts)
     fail_payload = {
-        "ok": False, "transient": all_deadline, "verify_rev": VERIFY_REV, "role": role, "trt_version": trt_ver,
+        "ok": False, "transient": all_deadline, "signal_killed": signal_killed, "unreaped": unreaped,
+        "verify_rev": VERIFY_REV, "role": role, "trt_version": trt_ver,
         "onnx_sha256": str(onnx_sha256).lower(), "elapsed_s": round(time.monotonic() - t0, 2), "attempts": attempts,
     }
     if not all_deadline:
@@ -776,6 +799,7 @@ class TrtActionEngineManager:
             "--taxonomy-hash", taxonomy_hash, "--normalization", normalization,
             "--shape", ",".join(str(int(x)) for x in shape),
             "--out", str(engine_out), "--failed", str(failed_out),
+            "--workspace-mib", "64",
             "--deadline-s", str(max(10.0, exec_budget - 4.0)),
         ]
         env = dict(os.environ)
@@ -791,8 +815,10 @@ class TrtActionEngineManager:
                 log.info("[trt-action] isolated build ok for %s: %s", role, out.strip()[-240:])
                 return "ok"
             log.warning("[trt-action] isolated build failed for %s (rc=%s): %s", role, rc, (err + " " + out).strip()[-320:])
-            if rc == -2:
+            if rc in (-2, 76):
                 return "unreaped"
+            if rc < -2 or rc >= 128:
+                return "signal_killed"
             return "transient" if rc in (-1, 75) else "failed"
         except Exception as error:
             log.warning("[trt-action] isolated build exception for %s: %s", role, error)
@@ -838,7 +864,8 @@ class TrtActionEngineManager:
                         if rem < 25.0:
                             return "transient"
                         # Memory admission floor is ALWAYS mandatory (even if serialize_loads=False).
-                        admit_budget = min(rem * 0.45, 60.0)
+                        # Keep wait bounded <=30s so background TRT promotion never stalls pose startup.
+                        admit_budget = min(rem * 0.35, 30.0)
                         try:
                             with pose_engine_load_slot(
                                 log, True, min_available_mib=BUILD_MIN_AVAIL_MIB, deadline_s=admit_budget
@@ -850,18 +877,23 @@ class TrtActionEngineManager:
                                     role=spec["role"], onnx_path=spec["onnx_path"], onnx_sha=spec["onnx_sha"],
                                     taxonomy_hash=spec["taxonomy_hash"], normalization=spec["normalization"],
                                     shape=spec["shape"], engine_out=engine_p, failed_out=failed_p,
-                                    timeout_s=build_rem,
+                                    timeout_s=min(build_rem, 120.0),
                                 )
                                 if status == "ok" and has_verified_cache_metadata(engine_p, spec["onnx_sha"], trt_ver):
                                     return "ok"
-                                if status == "unreaped":
+                                if status in ("unreaped", "signal_killed"):
+                                    reason = (
+                                        "unreaped_builder_process_group"
+                                        if status == "unreaped"
+                                        else "builder_signal_killed_oom"
+                                    )
                                     tmp_f = failed_p.with_suffix(".tmp.%d" % os.getpid())
                                     tmp_f.write_text(json.dumps({
                                         "ok": False, "verify_rev": VERIFY_REV, "role": spec["role"],
-                                        "reason": "unreaped_builder_process_group",
+                                        "reason": reason,
                                     }) + "\n", encoding="utf-8")
                                     os.replace(tmp_f, failed_p)
-                                    return "unreaped"
+                                    return "unreaped" if status == "unreaped" else "failed"
                                 return "transient" if status == "transient" else "failed"
                         except PoseEngineAdmissionError as error:
                             log.warning("[trt-action] build admission refused (%s); staying on CPU ORT", error)
@@ -925,8 +957,8 @@ class TrtActionEngineManager:
 
             from utils.tensorrt_runtime import TensorRTEngine
 
-            # Mandatory fail-closed memory admission (768 MiB floor); plan bytes read ONLY inside slot.
-            with pose_engine_load_slot(log, True, min_available_mib=LOAD_MIN_AVAIL_MIB, deadline_s=min(rem - 2.0, 60.0)):
+            # Mandatory fail-closed memory admission (512 MiB floor); plan bytes read ONLY inside slot.
+            with pose_engine_load_slot(log, True, min_available_mib=LOAD_MIN_AVAIL_MIB, deadline_s=min(rem - 2.0, 30.0)):
                 if time.monotonic() >= deadline:
                     raise PoseEngineAdmissionError("promotion deadline expired after load admission")
                 act_bytes = read_verified_plan_bytes(act_eng_p, action_sha, trt_ver)
@@ -946,6 +978,12 @@ class TrtActionEngineManager:
                 if rgb_eng_p is not None:
                     if time.monotonic() >= deadline:
                         raise PoseEngineAdmissionError("promotion deadline expired before rgb126 load")
+                    avail_rgb = host_available_mib()
+                    if avail_rgb is None or avail_rgb < LOAD_MIN_AVAIL_MIB:
+                        raise PoseEngineAdmissionError(
+                            "insufficient host MemAvailable before rgb126 load (%r < %d MiB)"
+                            % (avail_rgb, LOAD_MIN_AVAIL_MIB)
+                        )
                     rgb_bytes = read_verified_plan_bytes(rgb_eng_p, str(rgb_sha), trt_ver)
                     if rgb_bytes is None:
                         raise RuntimeError("cached rgb126 plan failed receipt/SHA-256 verification")
@@ -1034,7 +1072,7 @@ def main(argv: Optional[list] = None) -> int:
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--failed", required=True, type=Path)
     ap.add_argument("--no-fp16", action="store_true")
-    ap.add_argument("--workspace-mib", type=int, default=128)
+    ap.add_argument("--workspace-mib", type=int, default=64)
     ap.add_argument("--deadline-s", type=float, default=160.0)
     args = ap.parse_args(argv)
     shape = tuple(int(x) for x in args.shape.split(","))
@@ -1046,6 +1084,10 @@ def main(argv: Optional[list] = None) -> int:
     print(json.dumps(res, sort_keys=True))
     if res.get("ok"):
         return 0
+    if res.get("unreaped"):
+        return 76
+    if res.get("signal_killed"):
+        return 137
     return 75 if res.get("transient") else 1
 
 

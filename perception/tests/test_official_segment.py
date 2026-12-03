@@ -1094,6 +1094,164 @@ class OfficialSegmentTests(unittest.TestCase):
         self.assertIsNone(buf2.pop_for_flush_with_gen(6.0, allow_quiet=True))
         self.assertEqual(len(buf2._records), 0)
 
+    def test_v12_weak_none_guard_split_router_cpu_first_ske_carry_and_trt_floors(self):
+        from plugins.official_segment import SegmentObservationBuffer, fuse_v12_split_router
+        from plugins import trt_action_cache as tac
+
+        # 1. TRT admission floors, workspace-scoped cache key, & OOM signal cooldown
+        self.assertEqual(
+            (tac.BUILD_MIN_AVAIL_MIB, tac.LOAD_MIN_AVAIL_MIB, tac.ADMISSION_RETRY_S, tac.VERIFY_REV),
+            (960, 512, 20.0, "v3_ws64"),
+        )
+        # Parent must write shared .failed.json under build lock when isolated builder is SIGKILLed (-9)
+        shm_oom = self.root / "shm_oom"
+        shm_oom.mkdir()
+        fake_onnx = self.root / "model.onnx"
+        mgr_oom = tac.TrtActionEngineManager()
+        with patch.dict("os.environ", {"ACTION_TRT_CACHE_DIR": str(shm_oom)}, clear=False):
+            ep, fp, lp = tac.engine_cache_paths("action126", "deadbeef", "10.3.0")
+            spec = {"role": "action126", "onnx_path": fake_onnx, "onnx_sha": "deadbeef",
+                    "taxonomy_hash": "t", "normalization": "fix", "shape": INPUT_SHAPE,
+                    "engine_p": ep, "failed_p": fp, "lock_p": lp}
+            with patch.object(mgr_oom, "_run_isolated_build", return_value="signal_killed"):
+                st = mgr_oom._ensure_plan_on_shm(spec, trt_ver="10.3.0", serialize_loads=True, deadline=time.monotonic() + 60.0)
+            self.assertEqual(st, "failed")
+            self.assertTrue(fp.is_file())
+            self.assertTrue(tac._is_active_failure(fp))
+
+        # 2. Weak-'none' guard requires credible alternative (>=0.05); static 0.994 'none' stays 'none' & is suppressed early
+        class _ConfigurableEngine(_FakeBodyEngine):
+            def __init__(self, logits_vec):
+                super().__init__(target_idx=0)
+                self._vec = logits_vec
+
+            def infer(self, blob):
+                self.calls += 1
+                return [self._vec.copy()]
+
+        boxes = np.array([[100.0, 100.0, 300.0, 400.0]], dtype=np.float32)
+        scores = np.array([0.95], dtype=np.float32)
+        kp = np.zeros((1, 17, 3), dtype=np.float32); kp[0, :, :2] = 200.0; kp[0, :, 2] = 0.9
+        short_recs = [[0.0, 0.0, boxes, scores, kp, (480, 640), None], [0.6, 0.6, boxes, scores, kp, (480, 640), None]]
+        long_recs = [[0.0, 0.0, boxes, scores, kp, (480, 640), None], [2.0, 2.0, boxes, scores, kp, (480, 640), None]]
+
+        weak_none = np.full((1, 126), -1.0, dtype=np.float32)
+        weak_none[0, 37] = 4.0; weak_none[0, 4] = 3.2  # p_none < 0.92, credible alt="wear jacket" (>=0.05)
+        act_w = OfficialActionBackend(manifest_path=self.root / "artifact.json", window_s=5.0, min_score=0.0, engine=_ConfigurableEngine(weak_none))
+        seg_w = OfficialSegmentMultimodalBackend(act_w, none_min_prob=0.92, none_max_alt_prob=0.08, none_min_alt_prob=0.05, none_min_span_s=1.80)
+        res_w = seg_w.recognize_segment(long_recs, trigger="continuous_fallback")
+        self.assertEqual(res_w["activity"]["name"], "wear jacket")
+        self.assertTrue(res_w["evidence"]["none_suppressed"])
+        self.assertTrue(res_w["evidence"]["raw_is_none"])
+
+        # Pure static 0.994 'none' with ~0.00004 alt (<0.05) must NOT fabricate bogus 'drink water'
+        strong_none = np.full((1, 126), -1.0, dtype=np.float32)
+        strong_none[0, 37] = 9.0
+        act_s = OfficialActionBackend(manifest_path=self.root / "artifact.json", window_s=5.0, min_score=0.0, engine=_ConfigurableEngine(strong_none))
+        seg_s = OfficialSegmentMultimodalBackend(act_s, none_min_prob=0.92, none_max_alt_prob=0.08, none_min_alt_prob=0.05, none_min_span_s=1.80)
+        res_short = seg_s.recognize_segment(short_recs, trigger="live_segment")
+        self.assertEqual(res_short["activity"]["name"], "none")
+        self.assertFalse(res_short["evidence"]["none_suppressed"])
+
+        # 3. CPU fallback Flush #1 emits "live_segment_ske" ONCE; retry upgrades to full multimodal "live_segment"
+        buf = SegmentObservationBuffer(
+            quiet_s=0.40, first_live_s=0.55, first_live_fallback_s=0.80,
+            min_flush_gap_s=1.15, live_motion_thresh=0.08, cpu_first_live_ske=True,
+            gpu_cadence={"first_live_s": 0.55, "first_live_fallback_s": 0.85, "max_unflushed_s": 0.95,
+                         "min_flush_gap_s": 0.65, "min_motion_frames": 1, "min_first_poses": 3, "min_fallback_poses": 2},
+        )
+        kp_mv = kp.copy(); kp_mv[0, 9, 1] -= 60.0
+        buf.note_ingress(10.0)
+        buf.record_observation(0.0, 10.0, boxes, scores, kp, (480, 640))
+        buf.record_observation(0.3, 10.3, boxes, scores, kp_mv, (480, 640))
+        buf.record_observation(0.6, 10.6, boxes, scores, kp_mv, (480, 640))
+        pop_cpu1 = buf.pop_for_flush_with_gen(10.6, max_unflushed_s=1.80, allow_quiet=False)
+        self.assertEqual(pop_cpu1[1], "live_segment_ske")
+        # If first skeleton flush fails to publish, next retry MUST upgrade to full multimodal "live_segment"!
+        buf.note_flush_done(10.7, published=False, generation=pop_cpu1[2], trigger=pop_cpu1[1], obs_seq=pop_cpu1[3])
+        buf.record_observation(0.95, 10.95, boxes, scores, kp_mv, (480, 640))
+        pop_cpu2 = buf.pop_for_flush_with_gen(10.95, max_unflushed_s=1.80, allow_quiet=False)
+        self.assertEqual(pop_cpu2[1], "live_segment")
+
+        # 4. Split router rejects NaN / overlapping class IDs at validation time
+        pb = np.full(126, 1e-4, dtype=np.float32); pb[0] = 0.90; pb /= pb.sum()
+        pr = np.full(126, 1e-4, dtype=np.float32); pr[16] = 0.95; pr /= pr.sum()
+        bad_nan = {"mode": "v12_split_poe", "inv_tb": 1.15, "inv_tr": 1.15, "g_sharp_r": float("nan"),
+                   "group_classes_0": {"house13": [16]}, "group_logits": {"house13": 1.2}}
+        with self.assertRaises(ActionBackendError):
+            fuse_v12_split_router(pb, pr, bad_nan)
+        bad_ov = {"mode": "v12_split_poe", "inv_tb": 1.15, "inv_tr": 1.15,
+                  "group_classes_0": {"a": [16], "b": [16]}, "group_logits": {"a": 0.0, "b": 1.0}}
+        with self.assertRaises(ActionBackendError):
+            fuse_v12_split_router(pb, pr, bad_ov)
+
+        # 5. E1b mature carry: early live not carried, mature carried, mature 'none' clears carry, global config applies!
+        plugin, _ = _plugin({
+            "action_backend": "official126", "official_action_manifest": str(self.root / "artifact.json"),
+            "activity_mode": "segment", "activity_carry_min_span_s": 1.40, "activity_suppress_early_none_s": 1.40,
+            "activity_none_min_prob": 0.92, "activity_none_max_alt_prob": 0.08,
+            "activity_none_min_alt_prob": 0.05, "activity_none_min_span_s": 1.80,
+            "fps": 30, "max_persons": 1, "label_hold": 1,
+        })
+        plugin.dispatch("pose", {"action": "config", "activity_carry_min_span_s": 1.40})
+        self.assertEqual(plugin._activity_carry_min_span_s, 1.40)
+        with patch("plugins.official_action._OnnxEngine", return_value=_ConfigurableEngine(strong_none)):
+            plugin.dispatch("pose", {"action": "start", "input_topic": "/cam/e1b_carry"})
+            node = plugin._nodes["/cam/e1b_carry"]
+            # Early 0.6s strong 'none' must be withheld (not published, stop_flush still eligible!)
+            node._run_segment_verdict(short_recs, "live_segment")
+            self.assertEqual(node._segment_count, 0)
+            self.assertIsNone(node._last_segment_activity)
+            # Mature real verdict sets carry, then mature 'none' clears carry
+            node._segment_backend.action_backend._engine = _FakeBodyEngine(target_idx=4)
+            node._run_segment_verdict(long_recs, "live_segment")
+            self.assertEqual((node._last_segment_activity or {}).get("name"), "wear jacket")
+            node._segment_backend.action_backend._engine = _ConfigurableEngine(strong_none)
+            node._run_segment_verdict(long_recs, "continuous_fallback")
+            self.assertIsNone(node._last_segment_activity)
+            plugin.dispatch("pose", {"action": "stop"})
+
+        # 6. Regression guards: (a) 1.50s confident 'none' (0.935 vs 0.060) stays 'none',
+        # (b) slow-pose branch honors single-shot skeleton guard & cooldown,
+        # (c) child trtexec SIGKILL (-9) aborts immediately after 1 call.
+        conf_none = np.full((1, 126), -8.0, dtype=np.float32)
+        conf_none[0, 37] = 5.0; conf_none[0, 4] = 2.25  # p_none ~ 0.94, alt ~ 0.06
+        act_c = OfficialActionBackend(manifest_path=self.root / "artifact.json", window_s=5.0, min_score=0.0, engine=_ConfigurableEngine(conf_none))
+        seg_c = OfficialSegmentMultimodalBackend(act_c, none_min_prob=0.92, none_max_alt_prob=0.08, none_min_alt_prob=0.05, none_min_span_s=1.40)
+        mid_recs = [[0.0, 0.0, boxes, scores, kp, (480, 640), None], [1.5, 1.5, boxes, scores, kp, (480, 640), None]]
+        res_c = seg_c.recognize_segment(mid_recs, trigger="live_segment")
+        self.assertEqual(res_c["activity"]["name"], "none")
+        self.assertFalse(res_c["evidence"]["none_suppressed"])
+
+        slow_buf = SegmentObservationBuffer(quiet_s=0.40, first_live_s=0.55, first_live_fallback_s=0.80, min_flush_gap_s=1.15, live_motion_thresh=0.08, cpu_first_live_ske=True)
+        slow_buf.note_ingress(10.0)
+        slow_buf.record_observation(0.0, 10.0, boxes, scores, kp, (480, 640), pose_ms=450.0)
+        p_s1 = slow_buf.pop_for_flush_with_gen(10.01, max_unflushed_s=1.80, allow_quiet=False)
+        self.assertEqual(p_s1[1], "live_segment_ske")
+        slow_buf.note_flush_done(10.05, published=False, generation=p_s1[2], trigger=p_s1[1], obs_seq=p_s1[3])
+        self.assertIsNone(slow_buf.pop_for_flush_with_gen(10.10, max_unflushed_s=1.80, allow_quiet=False))
+        p_s2 = slow_buf.pop_for_flush_with_gen(10.30, max_unflushed_s=1.80, allow_quiet=False)
+        self.assertEqual(p_s2[1], "live_segment")
+
+        calls = {"n": 0}
+        def _fake_pg(*args, **kwargs):
+            calls["n"] += 1
+            return -9, "", "killed"
+        with patch("plugins.trt_action_cache._find_trtexec", return_value="/usr/bin/trtexec"), \
+             patch("plugins.trt_action_cache._run_pg_subprocess", side_effect=_fake_pg):
+            ok_t, msg_t = tac._build_plan_with_trtexec(self.root / "model.onnx", self.root / "out.eng", fp16=True, trt_ver="10.3.0", workspace_mib=64)
+        self.assertFalse(ok_t)
+        self.assertTrue(msg_t.startswith("signal_killed:"))
+        self.assertEqual(calls["n"], 1)
+
+        # (d) 31s-apart records leave only 1 in-window pose -> obs_count=1, obs_span_s=0.0, MUST NOT relabel!
+        gap_recs = [[0.0, 0.0, boxes, scores, kp, (480, 640), None], [31.0, 31.0, boxes, scores, kp, (480, 640), None]]
+        res_gap = seg_w.recognize_segment(gap_recs, trigger="continuous_fallback")
+        self.assertEqual(res_gap["evidence"]["observations"], 1)
+        self.assertEqual(res_gap["evidence"]["obs_span_s"], 0.0)
+        self.assertEqual(res_gap["activity"]["name"], "none")
+        self.assertFalse(res_gap["evidence"]["none_suppressed"])
+
 
 if __name__ == "__main__":
     unittest.main()
