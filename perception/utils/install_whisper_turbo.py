@@ -20,6 +20,8 @@ from pathlib import Path
 
 DEFAULT_BASE = ("https://www.modelscope.cn/models/"
                 "Flame4pd/asr-whisper-large-v3-turbo-q5-v1/resolve")
+MANIFEST_PATH = Path("/tmp/whisper-turbo-release.json")
+REQUIRED_JP5_CUDA_PREFIXES = ("cuda-compat-", "cuda-cudart-", "libcublas-")
 
 
 def _open_url(url: str, direct: bool = False):
@@ -106,7 +108,7 @@ def main() -> int:
     base = args.base_url.rstrip("/") + "/" + urllib.parse.quote(args.revision)
     manifest_url = base + "/release.json"
     print(f"[whisper-turbo] release base {base} (direct={_is_direct_url(manifest_url)})", flush=True)
-    manifest_path = Path("/tmp/whisper-turbo-release.json")
+    manifest_path = MANIFEST_PATH
     fetch(
         manifest_url,
         manifest_path,
@@ -114,6 +116,15 @@ def main() -> int:
         direct=_is_direct_url(manifest_url),
     )
     manifest = json.loads(manifest_path.read_text())
+    packages = manifest.get("cuda_runtime_packages", {}).get(f"jp{args.jp}", [])
+    if args.jp == "511":
+        names = [str(p.get("filename", "")) for p in packages if isinstance(p, dict)]
+        missing = [pfx for pfx in REQUIRED_JP5_CUDA_PREFIXES if not any(n.startswith(pfx) for n in names)]
+        if missing:
+            raise RuntimeError(
+                "release manifest is missing required cuda_runtime_packages.jp511 entries: "
+                + ", ".join(missing)
+            )
     files = {item["path"]: item for item in manifest["files"]}
 
     destination = Path(args.destination)
@@ -141,7 +152,6 @@ def main() -> int:
     make_symlinks(destination / "lib")
     # JP5's worker-private CUDA runtime enables lazy module loading without
     # replacing the image's CUDA libraries used by other plugins.
-    packages = manifest.get("cuda_runtime_packages", {}).get(f"jp{args.jp}", [])
     for package in packages:
         archive = Path("/tmp/whisper-cuda-runtime") / package["filename"]
         pkg_url = package["url"]

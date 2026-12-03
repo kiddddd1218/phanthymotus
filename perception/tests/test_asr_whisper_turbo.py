@@ -413,3 +413,117 @@ def test_silence_peak_thold_validation_and_forwarding(tmp_path, monkeypatch):
     sent = [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
     assert len(sent) == 3
     assert all(req.get("silence_peak_thold") == 0.0 for req in sent)
+
+
+def test_lid_rescue_predicted_language_used_for_retry_and_metadata(tmp_path, monkeypatch):
+    import json
+
+    worker = tmp_path / "worker"
+    log_path = tmp_path / "reqs.jsonl"
+    replies = [
+        {
+            "raw_text": "短い",
+            "predicted_language": "ja",
+            "base_lid": "en",
+            "lid_rescue_attempted": True,
+            "lid_rescue_accepted": True,
+            "lid_rescue_lang": "ja",
+            "segments": [{"t0": 0, "t1": 2400, "n_tokens": 12}],
+        },
+        {"raw_text": "前半", "predicted_language": "ja"},
+        {"raw_text": "後半", "predicted_language": "ja"},
+    ]
+    _scripted_worker(worker, log_path, replies)
+    (tmp_path / "model.bin").write_bytes(b"model")
+    monkeypatch.setenv("WHISPER_TURBO_WORKER", str(worker))
+
+    adapter = WhisperTurboAdapter(str(tmp_path), "gpu", 2)
+    try:
+        text, tags = adapter.transcribe_rich(_speech_with_valley_wav(24.0, 12.0), "auto")
+    finally:
+        adapter.close()
+    assert text == "前半後半"
+    assert tags == {"lang": "ja"}
+    assert adapter.last_language == "ja"
+    sent = [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
+    assert len(sent) == 3
+    assert "decode_language" not in sent[0]
+    assert sent[1]["decode_language"] == "ja" and sent[1]["adapter_language"] == "ja"
+    assert sent[2]["decode_language"] == "ja" and sent[2]["adapter_language"] == "ja"
+
+
+def test_lid_rescue_rejected_keeps_pass1_language(tmp_path, monkeypatch):
+    worker = tmp_path / "worker"
+    log_path = tmp_path / "reqs.jsonl"
+    replies = [
+        {
+            "raw_text": "Hello world",
+            "predicted_language": "en",
+            "base_lid": "en",
+            "lid_rescue_attempted": True,
+            "lid_rescue_accepted": False,
+            "lid_rescue_lang": "es",
+            "lid_rescue_timeout": False,
+        },
+    ]
+    _scripted_worker(worker, log_path, replies)
+    (tmp_path / "model.bin").write_bytes(b"model")
+    monkeypatch.setenv("WHISPER_TURBO_WORKER", str(worker))
+
+    adapter = WhisperTurboAdapter(str(tmp_path), "gpu", 2)
+    try:
+        text, tags = adapter.transcribe_rich(_wav_bytes(1.0), "auto")
+    finally:
+        adapter.close()
+    assert text == "Hello world"
+    assert tags == {"lang": "en"}
+    assert adapter.last_language == "en"
+
+
+def test_installer_fails_closed_when_jp5_cuda_runtime_missing(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    import sys
+    import pytest
+    from utils import install_whisper_turbo as inst
+
+    monkeypatch.setattr(inst, "MANIFEST_PATH", tmp_path / "release.json")
+    monkeypatch.setattr(inst, "make_symlinks", lambda _lib: None)
+
+    for bad_pkgs, expected_missing in [
+        ({}, "cuda-compat-"),
+        ({"jp511": [{"filename": "cuda-cudart-11-8_11.8.89-1_arm64.deb"}]}, "libcublas-"),
+    ]:
+        manifest = {
+            "version": 4,
+            "files": [
+                {"path": "jp511/bin/whisper_turbo_worker", "size": 3, "sha256": hashlib.sha256(b"bin").hexdigest()},
+                {"path": "include/whisper.h", "size": 3, "sha256": hashlib.sha256(b"hdr").hexdigest()},
+                {"path": "model/ggml-large-v3-turbo-q5_0.bin", "size": 3, "sha256": hashlib.sha256(b"mdl").hexdigest()},
+            ],
+            "cuda_runtime_packages": bad_pkgs,
+        }
+        mbytes = json.dumps(manifest).encode("utf-8")
+        msha = hashlib.sha256(mbytes).hexdigest()
+        fetched = []
+
+        def fake_fetch(url, destination, size=None, sha256=None, direct=False):
+            del size, sha256, direct
+            fetched.append(url)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(mbytes if url.endswith("/release.json") else b"x")
+
+        monkeypatch.setattr(inst, "fetch", fake_fetch)
+        monkeypatch.setattr(sys, "argv", [
+            "install_whisper_turbo.py",
+            "--base-url", "http://127.0.0.1:9999/releases",
+            "--revision", "bad-jp5",
+            "--manifest-sha256", msha,
+            "--jp", "511",
+            "--destination", str(tmp_path / "dest"),
+            "--model", str(tmp_path / "model" / "ggml-large-v3-turbo-q5_0.bin"),
+        ])
+        with pytest.raises(RuntimeError, match=expected_missing):
+            inst.main()
+        # Must fail immediately after manifest parse before fetching payload files
+        assert len(fetched) == 1 and fetched[0].endswith("/release.json")
