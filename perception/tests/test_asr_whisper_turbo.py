@@ -527,3 +527,45 @@ def test_installer_fails_closed_when_jp5_cuda_runtime_missing(tmp_path, monkeypa
             inst.main()
         # Must fail immediately after manifest parse before fetching payload files
         assert len(fetched) == 1 and fetched[0].endswith("/release.json")
+
+
+def test_lid_rescue_rank2_candidate_propagates_rescued_language(tmp_path, monkeypatch):
+    worker = tmp_path / "worker"
+    log_path = tmp_path / "reqs.jsonl"
+    replies = [
+        {
+            "raw_text": "El vuelo número 223345.",
+            "predicted_language": "es",
+            "base_lid": "en",
+            "lid_rescue_attempted": True,
+            "lid_rescue_accepted": True,
+            "lid_rescue_lang": "es",
+            "lid_rescue_timeout": False,
+        },
+    ]
+    _scripted_worker(worker, log_path, replies)
+    (tmp_path / "model.bin").write_bytes(b"model")
+    monkeypatch.setenv("WHISPER_TURBO_WORKER", str(worker))
+
+    adapter = WhisperTurboAdapter(str(tmp_path), "gpu", 2)
+    try:
+        text, tags = adapter.transcribe_rich(_wav_bytes(1.0), "auto")
+    finally:
+        adapter.close()
+    assert text == "El vuelo número 223345."
+    assert tags == {"lang": "es"}
+    assert adapter.last_language == "es"
+
+
+def test_worker_source_tiered_top2_lid_rescue_defaults_and_bounds():
+    src = (Path(__file__).resolve().parents[1] / "native" / "whisper_turbo_worker.cc").read_text(encoding="utf-8")
+    for token in (
+        "kLidRescueMaxLp = -0.50",
+        "kLidRescueMinP2 = 0.005",
+        "kLidRescueHighP2 = 0.02",
+        "kLidRescueLowP2MinAltLp = -0.45",
+        "kLidRescueEarlyStopLp = -0.40",
+        "kLidRescueMaxCandidates = 2",
+        'ParseBoundedInt(q, "lid_rescue_max_candidates", kLidRescueMaxCandidates, 1, 2)',
+    ):
+        assert token in src, f"missing expected tiered LID rescue contract: {token}"

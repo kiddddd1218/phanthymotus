@@ -32,11 +32,15 @@ static const std::vector<std::string> kDefaultLangs = {
 static constexpr size_t kMaxAudioSamples = 16000ULL * 600ULL; // 10 min cap
 static constexpr size_t kMaxTailSamples = 16000ULL * 10ULL;   // 10 s cap
 static constexpr float kSilencePeakThreshold = 1e-6f; // digital zero (PCM16 peak == 0)
-static constexpr double kLidRescueMaxLp = -0.55;
-static constexpr double kLidRescueMinP2 = 0.02;
+static constexpr double kLidRescueMaxLp = -0.50;
+static constexpr double kLidRescueMinP2 = 0.005;
+static constexpr double kLidRescueHighP2 = 0.02;
+static constexpr double kLidRescueLowP2MinAltLp = -0.45;
+static constexpr double kLidRescueEarlyStopLp = -0.40;
 static constexpr double kLidRescueMargin = 0.25;
 static constexpr int kLidRescueMinTokens = 6;
 static constexpr int kLidRescueMinAltTokens = 5;
+static constexpr int kLidRescueMaxCandidates = 2;
 static constexpr double kPacketTimeoutS = 120.0;
 static constexpr double kLidRescueMinRemainingS = 15.0;
 
@@ -46,6 +50,7 @@ struct DecodeResult {
     int final_lang = -1;
     int n_text_tokens = 0;
     double avg_logprob = 0.0;
+    bool has_nonfinite_lp = false;
 };
 
 static DecodeResult CollectDecodeResult(whisper_context *ctx) {
@@ -67,6 +72,8 @@ static DecodeResult CollectDecodeResult(whisper_context *ctx) {
             if (std::isfinite(td.plog)) {
                 sum_lp += static_cast<double>(td.plog);
                 ++r.n_text_tokens;
+            } else {
+                r.has_nonfinite_lp = true;
             }
         }
     }
@@ -218,7 +225,11 @@ int main(int argc, char **argv) {
         {"temperature_inc", 0.2}, {"th_temperature_inc", 0.0},
         {"en_scale", 0.50}, {"en_min_p2", 0.22},
         {"lid_rescue", true}, {"lid_rescue_max_lp", kLidRescueMaxLp},
-        {"lid_rescue_min_p2", kLidRescueMinP2}, {"lid_rescue_margin", kLidRescueMargin},
+        {"lid_rescue_min_p2", kLidRescueMinP2}, {"lid_rescue_high_p2", kLidRescueHighP2},
+        {"lid_rescue_low_p2_min_alt_lp", kLidRescueLowP2MinAltLp},
+        {"lid_rescue_early_stop_lp", kLidRescueEarlyStopLp},
+        {"lid_rescue_max_candidates", kLidRescueMaxCandidates},
+        {"lid_rescue_margin", kLidRescueMargin},
         {"lid_rescue_min_tokens", kLidRescueMinTokens},
         {"lid_rescue_min_alt_tokens", kLidRescueMinAltTokens},
         {"silence_peak_thold", kSilencePeakThreshold},
@@ -261,6 +272,10 @@ int main(int argc, char **argv) {
             const bool lid_rescue_enabled = ParseStrictBool(q, "lid_rescue", true);
             const double lid_rescue_max_lp = ParseBoundedDouble(q, "lid_rescue_max_lp", kLidRescueMaxLp, -10.0, 0.0);
             const double lid_rescue_min_p2 = ParseBoundedDouble(q, "lid_rescue_min_p2", kLidRescueMinP2, 0.0, 1.0);
+            const double lid_rescue_high_p2 = ParseBoundedDouble(q, "lid_rescue_high_p2", kLidRescueHighP2, 0.0, 1.0);
+            const double lid_rescue_low_p2_min_alt_lp = ParseBoundedDouble(q, "lid_rescue_low_p2_min_alt_lp", kLidRescueLowP2MinAltLp, -10.0, 0.0);
+            const double lid_rescue_early_stop_lp = ParseBoundedDouble(q, "lid_rescue_early_stop_lp", kLidRescueEarlyStopLp, -10.0, 0.0);
+            const int lid_rescue_max_candidates = ParseBoundedInt(q, "lid_rescue_max_candidates", kLidRescueMaxCandidates, 1, 2);
             const double lid_rescue_margin = ParseBoundedDouble(q, "lid_rescue_margin", kLidRescueMargin, 0.0, 10.0);
             const int lid_rescue_min_tokens = ParseBoundedInt(q, "lid_rescue_min_tokens", kLidRescueMinTokens, 1, 1000);
             const int lid_rescue_min_alt_tokens = ParseBoundedInt(q, "lid_rescue_min_alt_tokens", kLidRescueMinAltTokens, 1, 1000);
@@ -301,6 +316,8 @@ int main(int argc, char **argv) {
             std::string det;
             float best_non_en_p = 0.0f;
             std::string best_non_en_l;
+            float second_non_en_p = 0.0f;
+            std::string second_non_en_l;
             if (!q.contains("decode_language") || q.value("run_lid", false)) {
                 // Base encoder pass for language ID; whisper_full re-encodes with
                 // the selected adapter for transcription.
@@ -335,6 +352,7 @@ int main(int argc, char **argv) {
                                 ++matched_allowed;
                                 const std::string canon = whisper_lang_str(cid);
                                 float pr = probs[cid];
+                                if (!std::isfinite(pr) || pr < 0.0f || pr > 1.0f) continue;
                                 if (pr > best_p) {
                                     best_p = pr;
                                     best_l = canon;
@@ -342,8 +360,15 @@ int main(int argc, char **argv) {
                                 if (canon == "en") {
                                     p_en = pr;
                                 } else if (pr > best_non_en_p) {
+                                    if (canon != best_non_en_l) {
+                                        second_non_en_p = best_non_en_p;
+                                        second_non_en_l = best_non_en_l;
+                                    }
                                     best_non_en_p = pr;
                                     best_non_en_l = canon;
+                                } else if (canon != best_non_en_l && pr > second_non_en_p) {
+                                    second_non_en_p = pr;
+                                    second_non_en_l = canon;
                                 }
                             }
                         }
@@ -400,38 +425,66 @@ int main(int argc, char **argv) {
                 const bool auto_mode = !q.contains("decode_language") && !q.contains("adapter_language");
                 if (lid_rescue_enabled && auto_mode && no_context &&
                     det == "en" && !best_non_en_l.empty() &&
-                    static_cast<double>(best_non_en_p) >= lid_rescue_min_p2 &&
+                    best_non_en_p >= static_cast<float>(lid_rescue_min_p2) &&
+                    !res.has_nonfinite_lp && std::isfinite(res.avg_logprob) &&
                     res.n_text_tokens >= lid_rescue_min_tokens &&
                     res.avg_logprob <= lid_rescue_max_lp &&
                     deadline.RemainingSeconds() >= kLidRescueMinRemainingS) {
-                    lid_rescue_attempted = true;
-                    lid_rescue_lang = best_non_en_l;
-                    try {
-                        int alt_adapter = -1;
-                        auto ait = adapters.find(best_non_en_l);
-                        if (ait != adapters.end()) alt_adapter = ait->second;
-                        whisper_lora_set(ctx, alt_adapter);
-                        auto p2 = p;
-                        p2.no_context = true;
-                        p2.language = best_non_en_l.c_str();
-                        p2.temperature_inc = (!has_temp_inc && best_non_en_l == "th") ? th_temperature_inc : temperature_inc;
-                        lid_rescue_rc = whisper_full(ctx, p2, x.data(), static_cast<int>(x.size()));
-                        const bool p2_expired = Abort(&deadline);
-                        lid_rescue_timeout = p2_expired || (lid_rescue_rc != 0 && deadline.expired);
-                        if (lid_rescue_rc == 0 && !p2_expired) {
-                            DecodeResult r2 = CollectDecodeResult(ctx);
-                            if (r2.n_text_tokens >= lid_rescue_min_alt_tokens &&
-                                (r2.avg_logprob - res.avg_logprob) >= lid_rescue_margin) {
-                                res = std::move(r2);
-                                used_adapter = alt_adapter;
-                                used_adapter_lang = best_non_en_l;
-                                used_decode_lang = best_non_en_l;
-                                lid_rescue_accepted = true;
+                    const double pass1_lp = res.avg_logprob;
+                    std::vector<std::pair<std::string, float>> cands;
+                    cands.push_back({best_non_en_l, best_non_en_p});
+                    if (lid_rescue_max_candidates >= 2 && !second_non_en_l.empty() &&
+                        second_non_en_p >= static_cast<float>(lid_rescue_min_p2)) {
+                        cands.push_back({second_non_en_l, second_non_en_p});
+                    }
+                    double best_acc_lp = -1e9;
+                    for (const auto &cand : cands) {
+                        if (deadline.RemainingSeconds() < kLidRescueMinRemainingS) break;
+                        const std::string &cl = cand.first;
+                        const float cp = cand.second;
+                        lid_rescue_attempted = true;
+                        if (!lid_rescue_accepted) lid_rescue_lang = cl;
+                        try {
+                            int alt_adapter = -1;
+                            auto ait = adapters.find(cl);
+                            if (ait != adapters.end()) alt_adapter = ait->second;
+                            whisper_lora_set(ctx, alt_adapter);
+                            auto p2 = p;
+                            p2.no_context = true;
+                            p2.language = cl.c_str();
+                            p2.temperature_inc = (!has_temp_inc && cl == "th") ? th_temperature_inc : temperature_inc;
+                            const int cand_rc = whisper_full(ctx, p2, x.data(), static_cast<int>(x.size()));
+                            const bool p2_expired = Abort(&deadline);
+                            const bool cand_timeout = p2_expired || (cand_rc != 0 && deadline.expired);
+                            if (!lid_rescue_accepted) {
+                                lid_rescue_rc = cand_rc;
+                                lid_rescue_timeout = cand_timeout;
                             }
+                            if (cand_rc == 0 && !p2_expired) {
+                                DecodeResult r2 = CollectDecodeResult(ctx);
+                                const bool lp2_ok = (cp >= static_cast<float>(lid_rescue_high_p2)) || (r2.avg_logprob >= lid_rescue_low_p2_min_alt_lp);
+                                if (!r2.has_nonfinite_lp && std::isfinite(r2.avg_logprob) &&
+                                    lp2_ok && r2.n_text_tokens >= lid_rescue_min_alt_tokens &&
+                                    (r2.avg_logprob - pass1_lp) >= lid_rescue_margin &&
+                                    r2.avg_logprob > best_acc_lp) {
+                                    best_acc_lp = r2.avg_logprob;
+                                    res = std::move(r2);
+                                    used_adapter = alt_adapter;
+                                    used_adapter_lang = cl;
+                                    used_decode_lang = cl;
+                                    lid_rescue_lang = cl;
+                                    lid_rescue_rc = 0;
+                                    lid_rescue_timeout = false;
+                                    lid_rescue_accepted = true;
+                                    if (best_acc_lp >= lid_rescue_early_stop_lp) break;
+                                }
+                            }
+                        } catch (const std::bad_alloc &) {
+                            if (!lid_rescue_accepted) lid_rescue_rc = -1;
+                            break;
+                        } catch (...) {
+                            if (!lid_rescue_accepted) lid_rescue_rc = -1;
                         }
-                    } catch (...) {
-                        lid_rescue_rc = -1;
-                        // Keep completed Pass-1 transcript on recoverable Pass-2 failure.
                     }
                 }
             } else if (code == 0 && p1_expired) {

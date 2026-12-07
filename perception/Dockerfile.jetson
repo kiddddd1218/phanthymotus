@@ -690,8 +690,8 @@ ENV LD_LIBRARY_PATH="/opt/asr-language-id/lib:${LD_LIBRARY_PATH}"
 # with g++ (no nvcc needed in the runtime image).
 ARG TURBO_Q5=1
 ARG TURBO_RELEASE_BASE=http://172.28.4.81:34567/wangxinghong/asr/releases
-ARG TURBO_RELEASE_REVISION=v8-ja5h-lidrescue-20261204-r3
-ARG TURBO_MANIFEST_SHA256=ded912d331315608cfe3a7d245ddcc2177e7d269d0355d2d931d871a367165f8
+ARG TURBO_RELEASE_REVISION=v9-lid2-20261204-r2
+ARG TURBO_MANIFEST_SHA256=41bdef881326ce274d9702dc93f0605287cded4b8bd90d49efc28b17a46d89f4
 COPY perception/utils/install_whisper_turbo.py /tmp/install_whisper_turbo.py
 COPY perception/native/whisper_turbo_worker.cc /work/native/whisper_turbo_worker.cc
 RUN if [ "${TURBO_Q5}" = "1" ]; then \
