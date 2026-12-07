@@ -31,7 +31,7 @@ from plugins.official_action import (
     file_hash,
     schema_hash,
 )
-from plugins.pose_action import PoseTracker, body_height
+from plugins.pose_action import SEGMENT_TRACK_CANDIDATES, PoseTracker, body_height
 from utils.runtime_profile import memory_stage, release_idle_heap
 
 log = logging.getLogger(__name__)
@@ -111,6 +111,8 @@ class SegmentObservationBuffer:
         self._gpu_cadence = dict(gpu_cadence) if gpu_cadence else None
         self._cpu_first_live_ske = bool(cpu_first_live_ske)
         self._cpu_ske_attempted = False
+        self._cpu_ske_published = False
+        self._cpu_mm2_attempted = False
         self._gpu_fast_mode = False
         self._lock = threading.Lock()
         self._records = deque()
@@ -130,6 +132,9 @@ class SegmentObservationBuffer:
         self._ewma_pose_ms = 0.0
         self._anchor_kp = None
         self._anchor_bh = 0.0
+        self._anchor_wh = None
+        self._anchor_tid = None
+        self._anchor_missing = 0
         self._max_motion_disp = 0.0
         self._motion_frames = 0
 
@@ -174,6 +179,8 @@ class SegmentObservationBuffer:
             did_publish = (not suppressed_early_none) if published is None else bool(published)
             if did_publish:
                 self._published_for_segment += 1
+                if trigger == "live_segment_ske":
+                    self._cpu_ske_published = True
                 if trigger == "quiet_confirm":
                     seq = int(obs_seq) if obs_seq is not None else self._last_quiet_attempted_seq
                     if seq > self._last_quiet_published_seq:
@@ -196,6 +203,7 @@ class SegmentObservationBuffer:
         frame_hw: tuple,
         rgb_patch=None,
         pose_ms: float = 0.0,
+        live_track_ids: Optional[dict] = None,
     ) -> None:
         with self._lock:
             if pose_ms > 0.0:
@@ -209,32 +217,69 @@ class SegmentObservationBuffer:
                 self._first_ingress_mono = t_ref
             if t_ref > self._last_ingress_mono:
                 self._last_ingress_mono = t_ref
+            fh_i, fw_i = int(frame_hw[0]), int(frame_hw[1])
             rec = [
                 float(capture_t),
                 float(now_mono),
                 np.array(boxes, dtype=np.float32, copy=True),
                 np.array(scores, dtype=np.float32, copy=True),
                 np.array(keypoints, dtype=np.float32, copy=True),
-                (int(frame_hw[0]), int(frame_hw[1])),
+                (fh_i, fw_i),
                 rgb_patch,
+                dict(live_track_ids) if live_track_ids is not None else None,
             ]
-            # O(1) motion-onset tracking relative to initial primary pose (prevents firing on static lead-in)
+            # O(1) resolution-invariant motion-onset tracking relative to initial primary pose
             if len(rec[2]) > 0 and len(rec[4]) > 0:
                 best_i = int(np.argmax(rec[3])) if len(rec[3]) > 0 else 0
+                live = rec[7]
+                # Motion is one person's displacement from where THEY started.
+                # The best-scoring detection is not one person: with two people
+                # standing still it alternates, and their distance apart read
+                # as motion and fired the first flush early. When the live
+                # tracker names its tracks, follow the anchored one; when that
+                # person has been gone for three frames, start over.
+                if live is not None and self._anchor_kp is not None and self._anchor_tid is not None:
+                    best_i = next(
+                        (int(det) for det, tid in live.items()
+                         if int(tid) == self._anchor_tid and 0 <= int(det) < len(rec[4])),
+                        -1,
+                    )
+                    if best_i >= 0:
+                        self._anchor_missing = 0
+                    else:
+                        self._anchor_missing += 1
+                        if self._anchor_missing >= 3:
+                            self._anchor_kp = None
+                            best_i = int(np.argmax(rec[3])) if len(rec[3]) > 0 else 0
+            elif self._anchor_kp is not None and self._anchor_tid is not None:
+                # Nobody in frame is the anchored person being absent as well.
+                self._anchor_missing += 1
+                if self._anchor_missing >= 3:
+                    self._anchor_kp = None
+            if len(rec[2]) > 0 and len(rec[4]) > 0 and best_i >= 0:
                 kp0 = rec[4][best_i]
                 b0 = rec[2][best_i]
                 bh = max(40.0, float(b0[3] - b0[1]))
+                cur_wh = (max(1, fw_i), max(1, fh_i))
                 if self._anchor_kp is None:
                     self._anchor_kp = kp0.copy()
                     self._anchor_bh = bh
+                    self._anchor_wh = cur_wh
+                    self._anchor_tid = (
+                        int(live[best_i]) if live is not None and best_i in live else None)
+                    self._anchor_missing = 0
                 elif kp0.shape == self._anchor_kp.shape and kp0.shape[0] >= 13:
                     # Upper-body & torso joints (shoulders/elbows/wrists/hips = 5..12)
                     vis = (kp0[5:13, 2] > 0.30) & (self._anchor_kp[5:13, 2] > 0.30)
                     if vis.any():
+                        aw, ah = self._anchor_wh or cur_wh
+                        sx = float(aw) / float(cur_wh[0])
+                        sy = float(ah) / float(cur_wh[1])
+                        bh_norm = max(40.0, float(b0[3] - b0[1]) * sy)
                         d = np.hypot(
-                            kp0[5:13, 0][vis] - self._anchor_kp[5:13, 0][vis],
-                            kp0[5:13, 1][vis] - self._anchor_kp[5:13, 1][vis],
-                        ) / max(self._anchor_bh, bh, 40.0)
+                            kp0[5:13, 0][vis] * sx - self._anchor_kp[5:13, 0][vis],
+                            kp0[5:13, 1][vis] * sy - self._anchor_kp[5:13, 1][vis],
+                        ) / max(self._anchor_bh, bh_norm, 40.0)
                         mx = float(d.max())
                         if mx > self._max_motion_disp:
                             self._max_motion_disp = mx
@@ -258,7 +303,16 @@ class SegmentObservationBuffer:
                     ]
                     if len(ctx_holders) > self.max_ctx_patches:
                         for r in ctx_holders[1:-1:2]:
-                            r[6] = (r[6][0], r[6][1], None)
+                            r[6] = (r[6][0], r[6][1], None) + r[6][3:]
+
+    def _snapshot_locked(self) -> list:
+        """The buffered records as rows the flush owns.
+
+        Later observations thin the buffer's RGB patches by rewriting a row in
+        place. A flush that shared those rows could lose the only crop of its
+        actor while it was already computing. The arrays stay shared.
+        """
+        return [list(rec) for rec in self._records]
 
     def next_timeout_s(self, now_mono: float, default_s: float = 0.25) -> float:
         with self._lock:
@@ -307,7 +361,7 @@ class SegmentObservationBuffer:
                     or (self._published_for_segment > 0 and seq <= self._last_quiet_published_seq)
                 ):
                     return None
-                snap = list(self._records)
+                snap = self._snapshot_locked()
                 self._records.clear()
                 self._emitted_for_segment += 1
                 self._last_emitted_obs_seq = seq
@@ -324,7 +378,7 @@ class SegmentObservationBuffer:
                     and self._quiet_fail_count < 2
                 )
                 if new_obs or retry_quiet:
-                    snap = list(self._records)
+                    snap = self._snapshot_locked()
                     self._emitted_for_segment += 1
                     self._last_emitted_obs_seq = seq
                     self._last_quiet_attempted_seq = seq
@@ -348,9 +402,14 @@ class SegmentObservationBuffer:
                     self._generation += 1
                     self._anchor_kp = None
                     self._anchor_bh = 0.0
+                    self._anchor_wh = None
+                    self._anchor_tid = None
+                    self._anchor_missing = 0
                     self._max_motion_disp = 0.0
                     self._motion_frames = 0
                     self._cpu_ske_attempted = False
+                    self._cpu_ske_published = False
+                    self._cpu_mm2_attempted = False
                 return None
 
             # Progressive live whole-clip emission (full [0..now] trajectory, never clears
@@ -393,7 +452,7 @@ class SegmentObservationBuffer:
                     else:
                         fire_first = (elapsed_first >= eff_first_s and n >= 2)
                     if fire_first:
-                        snap = list(self._records)
+                        snap = self._snapshot_locked()
                         self._emitted_for_segment += 1
                         self._last_emitted_obs_seq = seq
                         self._last_emitted_was_quiet = False
@@ -421,7 +480,7 @@ class SegmentObservationBuffer:
                     or (n >= 2 and self._ewma_pose_ms >= 380.0)
                 )
             ):
-                snap = list(self._records)
+                snap = self._snapshot_locked()
                 self._emitted_for_segment += 1
                 self._last_emitted_obs_seq = seq
                 self._last_emitted_was_quiet = False
@@ -434,40 +493,62 @@ class SegmentObservationBuffer:
                 return snap, slow_trig, gen, seq
 
             ref_mono = self._last_flush_mono if self._last_flush_mono > 0.0 else self._first_ingress_mono
-            min_new = 2 if (eff_first_s > 0.0 and self._emitted_for_segment > 0) else 1
+            # Targeted CPU Flush #2 deadline: after fast skeleton-only Flush #1, fire the first
+            # full multimodal CPU flush by 1.45s from clip start (leaving ~0.55s before a 2.0s EOF
+            # even at 4-12 FPS), while preserving Flush #3+ low-CPU 1.75x spacing on long clips.
+            early_cpu_mm2 = (
+                not gcfg
+                and self._cpu_first_live_ske
+                and self._cpu_ske_published
+                and not self._cpu_mm2_attempted
+                and self._emitted_for_segment == 1
+                and self._first_ingress_mono > 0.0
+                and eff_max_unf_base > 0.0
+            )
+            min_new = 1 if early_cpu_mm2 else (2 if (eff_first_s > 0.0 and self._emitted_for_segment > 0) else 1)
             # Soft late-flush taper: CPU ORT tapers 1.75x at Flush #3+ to cut thermal load;
             # TensorRT GPU (~5 ms/flush) stays crisp through Flush #5, then tapers 1.50x.
             taper_after = int(gcfg.get("taper_after_flushes", 5)) if gcfg else 2
             taper_mult = float(gcfg.get("taper_mult", 1.50)) if gcfg else 1.75
-            taper = taper_mult if self._emitted_for_segment >= taper_after else 1.0
-            eff_gap = eff_min_gap_base * taper
+            taper = (
+                taper_mult
+                if (self._emitted_for_segment >= taper_after or (not gcfg and self._cpu_mm2_attempted))
+                else 1.0
+            )
+            eff_gap = min(eff_min_gap_base, 0.35) if early_cpu_mm2 else (eff_min_gap_base * taper)
             eff_max_unf = eff_max_unf_base * taper
             post_done_ok = (
                 eff_gap <= 0.0
                 or self._last_flush_done_mono <= 0.0
                 or (float(now_mono) - self._last_flush_done_mono) >= eff_gap
             )
+            due_elapsed = (
+                (ref_mono > 0.0 and (float(now_mono) - ref_mono) >= eff_max_unf)
+                or (early_cpu_mm2 and (float(now_mono) - self._first_ingress_mono) >= min(eff_max_unf, 1.45))
+            )
             if (
                 eff_max_unf > 0.0
                 and post_done_ok
                 and (seq - self._last_emitted_obs_seq) >= min_new
                 and n >= 2
-                and ref_mono > 0.0
-                and (float(now_mono) - ref_mono) >= eff_max_unf
+                and due_elapsed
             ):
-                snap = list(self._records)
+                snap = self._snapshot_locked()
                 self._emitted_for_segment += 1
                 self._last_emitted_obs_seq = seq
                 self._last_emitted_was_quiet = False
                 self._last_flush_mono = float(now_mono)
+                if early_cpu_mm2:
+                    self._cpu_mm2_attempted = True
                 return snap, "continuous_fallback", gen, seq
             return None
 
-    def reset(self) -> None:
+    def reset(self, first_ingress_mono: float = 0.0) -> None:
         with self._lock:
             self._records.clear()
-            self._last_ingress_mono = 0.0
-            self._first_ingress_mono = 0.0
+            t0 = float(first_ingress_mono or 0.0)
+            self._last_ingress_mono = t0 if t0 > 0.0 else 0.0
+            self._first_ingress_mono = t0 if t0 > 0.0 else 0.0
             self._last_flush_mono = 0.0
             self._last_flush_done_mono = 0.0
             self._emitted_for_segment = 0
@@ -482,9 +563,14 @@ class SegmentObservationBuffer:
             self._ewma_pose_ms = 0.0
             self._anchor_kp = None
             self._anchor_bh = 0.0
+            self._anchor_wh = None
+            self._anchor_tid = None
+            self._anchor_missing = 0
             self._max_motion_disp = 0.0
             self._motion_frames = 0
             self._cpu_ske_attempted = False
+            self._cpu_ske_published = False
+            self._cpu_mm2_attempted = False
 
 
 def _extended_wrists(kp: np.ndarray, width: int, height: int, extension: float = 0.35) -> list:
@@ -499,8 +585,11 @@ def _extended_wrists(kp: np.ndarray, width: int, height: int, extension: float =
     return pts
 
 
-def _crop_square_bgr_to_rgb(bgr: np.ndarray, cx: float, cy: float, side: float, out_hw: int):
-    import cv2
+def _crop_square_bgr_to_rgb(bgr: np.ndarray, cx: float, cy: float, side: float, out_hw: int,
+                            cv2_module=None):
+    cv2 = cv2_module
+    if cv2 is None:
+        import cv2
 
     h, w = bgr.shape[:2]
     half = max(0.5 * side, 24.0)
@@ -537,6 +626,29 @@ def _crop_square_bgr_to_rgb(bgr: np.ndarray, cx: float, cy: float, side: float, 
     return rgb, (rx0, ry0, out_hw / float(max(sw, 1)), out_hw / float(max(sh, 1)))
 
 
+def _letterbox_rgb(rgb: np.ndarray, side: int, cv2_module=None) -> np.ndarray:
+    """`vision_runtime.letterbox` to a square, resized with the caller's OpenCV.
+
+    Same geometry, interpolation and padding, so the context view the RGB model
+    sees is unchanged; only the module doing the resize is the verified one.
+    """
+    if cv2_module is None:
+        from plugins.vision_runtime import letterbox
+        return letterbox(rgb, side, side)[0]
+    from plugins.vision_runtime import PAD_VALUE
+
+    orig_h, orig_w = rgb.shape[:2]
+    if orig_h <= 0 or orig_w <= 0:
+        raise ValueError(f"empty frame: {rgb.shape}")
+    scale = min(side / orig_w, side / orig_h)
+    new_w, new_h = max(1, round(orig_w * scale)), max(1, round(orig_h * scale))
+    resized = cv2_module.resize(rgb, (new_w, new_h), interpolation=cv2_module.INTER_LINEAR)
+    canvas = np.full((side, side, rgb.shape[2]), PAD_VALUE, dtype=np.uint8)
+    pad_x, pad_y = (side - new_w) // 2, (side - new_h) // 2
+    canvas[pad_y:pad_y + new_h, pad_x:pad_x + new_w] = resized
+    return canvas
+
+
 def make_dual_roi_patch(
     bgr: np.ndarray,
     boxes,
@@ -545,11 +657,16 @@ def make_dual_roi_patch(
     *,
     crop_hw: int = 160,
     with_ctx: bool = True,
+    with_det_idx: bool = False,
+    cv2_module=None,
 ):
-    """Extract compact uint8 `(person_rgb, hand_obj_rgb, ctx_rgb)` while `bgr` is in L2 cache."""
-    import cv2
-    from plugins.vision_runtime import letterbox
+    """Extract compact uint8 `(person_rgb, hand_obj_rgb, ctx_rgb)` while `bgr` is in L2 cache.
 
+    `cv2_module` is the OpenCV module the caller already verified; every crop,
+    the context view included, is resized with it instead of whatever
+    `import cv2` resolves to by now. The context view is optional input: if it
+    cannot be made the person and hand crops are still returned.
+    """
     h, w = bgr.shape[:2]
     boxes_arr = np.asarray(boxes, dtype=np.float32)
     scores_arr = np.asarray(scores, dtype=np.float32)
@@ -557,12 +674,14 @@ def make_dual_roi_patch(
 
     ctx_rgb = None
     if with_ctx:
-        rgb_full = np.ascontiguousarray(bgr[..., ::-1])
-        ctx_rgb, _ = letterbox(rgb_full, int(crop_hw), int(crop_hw))
+        try:
+            ctx_rgb = _letterbox_rgb(np.ascontiguousarray(bgr[..., ::-1]), int(crop_hw), cv2_module)
+        except Exception:  # noqa: BLE001 — optional view; never lose the frame over it
+            ctx_rgb = None
 
     if len(boxes_arr) == 0:
-        p_rgb, _ = _crop_square_bgr_to_rgb(bgr, 0.5 * w, 0.5 * h, float(min(h, w)), crop_hw)
-        return (p_rgb, p_rgb, ctx_rgb)
+        p_rgb, _ = _crop_square_bgr_to_rgb(bgr, 0.5 * w, 0.5 * h, float(min(h, w)), crop_hw, cv2_module)
+        return (p_rgb, p_rgb, ctx_rgb, -1) if with_det_idx else (p_rgb, p_rgb, ctx_rgb)
 
     areas = (
         np.maximum(1.0, (boxes_arr[:, 2] - boxes_arr[:, 0]) * (boxes_arr[:, 3] - boxes_arr[:, 1]))
@@ -582,10 +701,10 @@ def make_dual_roi_patch(
     body_side = max(x1 - x0, y1 - y0, 120.0)
     cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
     p_side = body_side * 1.32
-    p_rgb, _ = _crop_square_bgr_to_rgb(bgr, cx, cy, p_side, crop_hw)
+    p_rgb, _ = _crop_square_bgr_to_rgb(bgr, cx, cy, p_side, crop_hw, cv2_module)
 
     if kp is None:
-        return (p_rgb, p_rgb, ctx_rgb)
+        return (p_rgb, p_rgb, ctx_rgb, best) if with_det_idx else (p_rgb, p_rgb, ctx_rgb)
 
     pts = _extended_wrists(kp, w, h, extension=0.35)
     if len(pts) == 2:
@@ -637,8 +756,8 @@ def make_dual_roi_patch(
     else:
         hx, hy, hs = cx, cy - 0.10 * p_side, max(0.48 * p_side, 112.0)
 
-    h_rgb, _ = _crop_square_bgr_to_rgb(bgr, hx, hy, hs, crop_hw)
-    return (p_rgb, h_rgb, ctx_rgb)
+    h_rgb, _ = _crop_square_bgr_to_rgb(bgr, hx, hy, hs, crop_hw, cv2_module)
+    return (p_rgb, h_rgb, ctx_rgb, best) if with_det_idx else (p_rgb, h_rgb, ctx_rgb)
 
 
 def _softmax_1d(logits: np.ndarray) -> np.ndarray:
@@ -1144,31 +1263,73 @@ class OfficialSegmentMultimodalBackend:
         tracker = PoseTracker(
             timeout_s=10.0,
             history_s=30.0,
-            centroid_max_travel=4.0,
+            centroid_max_travel=0.8,
             min_conf=0.30,
             label_hold=1,
+            max_centroid_speed=2.5,
         )
         track_weights = {}
         per_frame = []
+        has_live_ids = False
         t0 = float(records[0][0])
         last_t = -1e9
+        ref_wh = None
+        # Who is who. The live tracker already decided that frame by frame, with
+        # state this window does not hold (frames before it, tracks it still
+        # remembers). Associating the window again from scratch can only
+        # disagree with it, and where it does one person's frames and RGB crop
+        # end up in another person's verdict. So when every frame names its
+        # best detection, the recorded live ids ARE the tracks. Geometry is
+        # kept for rows recorded without ids.
+        use_live = all(
+            len(rec[3]) == 0
+            or (len(rec) >= 8 and rec[7] is not None and int(np.argmax(rec[3])) in rec[7])
+            for rec in records)
         for rec in records:
-            cap_t, _mono_t, boxes, scores, kps, (fh, fw), rgb_patch = rec
+            cap_t, _mono_t, boxes, scores, kps, (fh, fw), rgb_patch = rec[:7]
+            live_map = rec[7] if len(rec) >= 8 else None
+            if live_map is not None:
+                has_live_ids = True
             rel_t = float(cap_t) - t0
             if rel_t <= last_t:
                 rel_t = last_t + 1e-3
             last_t = rel_t
-            order = np.argsort(np.asarray(scores, dtype=np.float32))[::-1][:2]
+            if use_live:
+                obs_rows = []
+                named = sorted(
+                    ((int(det), int(tid)) for det, tid in (live_map or {}).items()
+                     if 0 <= int(det) < len(scores)),
+                    key=lambda row: -float(scores[row[0]]))
+                for det, tid in named:
+                    bx, sc = boxes[det], float(scores[det])
+                    area = max(1.0, float(bx[2] - bx[0]) * float(bx[3] - bx[1])) / max(1.0, float(fw * fh))
+                    track_weights[tid] = track_weights.get(tid, 0.0) + sc * (0.5 + area)
+                    obs_rows.append((tid, bx, sc, kps[det], det))
+                per_frame.append((rel_t, (fw, fh), obs_rows, rgb_patch, live_map, float(cap_t)))
+                continue
+            if ref_wh is None and fw > 0 and fh > 0:
+                ref_wh = (fw, fh)
+            order = np.argsort(np.asarray(scores, dtype=np.float32))[::-1][:SEGMENT_TRACK_CANDIDATES]
             b_sel = boxes[order] if len(order) else np.zeros((0, 4), dtype=np.float32)
             s_sel = scores[order] if len(order) else np.zeros((0,), dtype=np.float32)
             k_sel = kps[order] if len(order) else np.zeros((0, 17, 3), dtype=np.float32)
-            tracks = tracker.update(b_sel, k_sel, rel_t, image_size=(fw, fh))
+            if ref_wh is not None and (fw, fh) != ref_wh and fw > 0 and fh > 0 and len(order):
+                sx, sy = float(ref_wh[0]) / float(fw), float(ref_wh[1]) / float(fh)
+                b_trk = np.asarray(b_sel, dtype=np.float32).copy()
+                b_trk[:, [0, 2]] *= sx
+                b_trk[:, [1, 3]] *= sy
+                k_trk = np.asarray(k_sel, dtype=np.float32).copy()
+                k_trk[..., 0] *= sx
+                k_trk[..., 1] *= sy
+                tracks = tracker.update(b_trk, k_trk, rel_t, image_size=ref_wh)
+            else:
+                tracks = tracker.update(b_sel, k_sel, rel_t, image_size=(fw, fh))
             obs_rows = []
-            for tr, bx, sc, kp in zip(tracks, b_sel, s_sel, k_sel):
+            for det_orig, tr, bx, sc, kp in zip(order, tracks, b_sel, s_sel, k_sel):
                 area = max(1.0, float(bx[2] - bx[0]) * float(bx[3] - bx[1])) / max(1.0, float(fw * fh))
                 track_weights[tr.id] = track_weights.get(tr.id, 0.0) + float(sc) * (0.5 + area)
-                obs_rows.append((tr.id, bx, float(sc), kp))
-            per_frame.append((rel_t, (fw, fh), obs_rows, rgb_patch))
+                obs_rows.append((tr.id, bx, float(sc), kp, int(det_orig)))
+            per_frame.append((rel_t, (fw, fh), obs_rows, rgb_patch, live_map, float(cap_t)))
 
         if not track_weights:
             return None
@@ -1176,30 +1337,53 @@ class OfficialSegmentMultimodalBackend:
         primary_id = max(track_weights, key=track_weights.get)
         times = []
         kpts_seq = []
+        obs_sizes = []
         snap_obs = None
         patched_list = []
+        primary_live_id = None
+        primary_last_t = None
         last_size = (640, 480)
-        for rel_t, wh, obs_rows, rgb_patch in per_frame:
-            last_size = wh
+        for rel_t, wh, obs_rows, rgb_patch, live_map, cap_t in per_frame:
             chosen = next((r for r in obs_rows if r[0] == primary_id), None)
             if chosen is not None:
-                snap_obs = (wh, chosen)
+                last_size = wh
+                primary_last_t = cap_t
+                snap_obs = (wh, chosen[:4])
                 times.append(rel_t)
                 kpts_seq.append(chosen[3])
-            elif obs_rows:
-                times.append(rel_t)
-                kpts_seq.append(obs_rows[0][3])
-            if rgb_patch is not None:
-                patched_list.append(rgb_patch)
+                obs_sizes.append(wh)
+                if live_map is not None:
+                    primary_live_id = (
+                        int(live_map[chosen[4]]) if chosen[4] in live_map else None
+                    )
+                else:
+                    primary_live_id = None
+                if rgb_patch is not None:
+                    patch_det = rgb_patch[3] if len(rgb_patch) >= 4 else None
+                    if (patch_det is None and len(obs_rows) == 1) or (
+                        patch_det is not None and int(patch_det) == chosen[4]
+                    ):
+                        patched_list.append(rgb_patch[:3])
 
         if not kpts_seq or snap_obs is None:
             return None
+
+        lw, lh = float(max(last_size[0], 1)), float(max(last_size[1], 1))
+        kpts_norm = []
+        for (rw, rh), kp_arr in zip(obs_sizes, kpts_seq):
+            if (rw, rh) != last_size and rw > 0 and rh > 0:
+                kp_s = np.asarray(kp_arr, dtype=np.float32).copy()
+                kp_s[..., 0] *= lw / float(rw)
+                kp_s[..., 1] *= lh / float(rh)
+                kpts_norm.append(kp_s)
+            else:
+                kpts_norm.append(kp_arr)
 
         resample_mode = getattr(self.action_backend, "resample", "linear_time")
         normalization = getattr(self.action_backend, "normalization", "fix")
         blob = causal_blob(
             times,
-            kpts_seq,
+            kpts_norm,
             last_size,
             times[-1],
             30.0,
@@ -1376,6 +1560,9 @@ class OfficialSegmentMultimodalBackend:
             "scores": np.asarray([snap_score], dtype=np.float32),
             "keypoints": np.asarray([snap_kp], dtype=np.float32),
             "image_wh": snap_wh,
+            "primary_track_id": primary_live_id,
+            "primary_last_t": primary_last_t,
+            "has_live_track_ids": has_live_ids,
             "evidence": {
                 "backend": "official126_segment",
                 "action_runtime": action_runtime,

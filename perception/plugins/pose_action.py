@@ -1195,6 +1195,15 @@ class PoseTrack:
         return self.history[-1] if self.history else None
 
 
+# How many detections per frame a segment-mode tracker associates, best score
+# first — the live one in plugins/pose.py and the per-flush one in
+# plugins/official_segment.py, which must agree because the second names its
+# winner by the first's track id. It is more than is ever published: a person
+# who is not associated has no track of their own, and the first time they
+# outscore the actor they are matched to the actor's.
+SEGMENT_TRACK_CANDIDATES = 6
+
+
 class PoseTracker:
     """Greedy IoU association, so actions have a timeline to be computed over.
 
@@ -1207,7 +1216,8 @@ class PoseTracker:
     def __init__(self, history_s: float = 3.0, iou_min: float = 0.2,
                  timeout_s: float = 1.0, min_conf: float = 0.3,
                  centroid_max_travel: float = 1.0,
-                 label_hold: int = 3):
+                 label_hold: int = 3,
+                 max_centroid_speed: Optional[float] = None):
         self.history_s = float(history_s)
         self.iou_min = float(iou_min)
         self.timeout_s = float(timeout_s)
@@ -1232,6 +1242,9 @@ class PoseTracker:
         # every temporal label undetectable. This tracker is explicitly not
         # re-identification, so it has no identity to protect.
         self.centroid_max_travel = float(centroid_max_travel)
+        self.max_centroid_speed = (
+            float(max_centroid_speed) if max_centroid_speed is not None else None
+        )
         self.label_hold = max(1, int(label_hold))
         self._tracks: list = []
         self._next_id = 1
@@ -1243,7 +1256,7 @@ class PoseTracker:
     def reset(self) -> None:
         self._tracks = []
 
-    def _affinity(self, box, keypoints, track) -> Optional[float]:
+    def _affinity(self, box, keypoints, track, now: Optional[float] = None) -> Optional[float]:
         """How much this detection looks like the continuation of `track`.
 
         IoU alone is not enough, and the case it fails is the one that matters
@@ -1270,6 +1283,23 @@ class PoseTracker:
         if current is None:
             return None
         overlap = _iou(box, current.box)
+        if self.max_centroid_speed is not None and now is not None:
+            # Segment-mode trackers only. Here the velocity gate comes first
+            # and overlap cannot outvote it: two people standing close overlap
+            # well above `iou_min`, and a track that changes owner takes the
+            # carried action and the RGB crop with it.
+            dt = max(0.0, float(now) - float(track.last_seen))
+            max_travel = min(self.centroid_max_travel, 0.20 + self.max_centroid_speed * dt)
+            travel, on_joints = self._body_travel(box, keypoints, current)
+            if travel > max_travel:
+                return None
+            if overlap >= self.iou_min:
+                return 1.0 + overlap
+            if not on_joints:
+                return None               # box centres gate a match, they do not make one
+            return 1.0 - travel / max(max_travel, 1e-6)
+
+        # Rolling/rules trackers: unchanged.
         if overlap >= self.iou_min:
             return 1.0 + overlap          # ranked above any centroid-only match
 
@@ -1286,6 +1316,41 @@ class PoseTracker:
             return None
         return 1.0 - travel / self.centroid_max_travel
 
+    def _body_travel(self, box, keypoints, current) -> tuple:
+        """`(travel, on_joints)`: how far the body moved since `current`.
+
+        The velocity gate needs a displacement that means "the person moved",
+        and the visible-joint centroid is not one. It averages whichever joints
+        cleared `min_conf` in each frame, so a knee dropping out moves it while
+        nobody moves, and a real step is cancelled when the two frames average
+        different joints. Only joints visible in BOTH frames are compared. With
+        fewer than two of them the box centres stand in, so a detection with no
+        usable joints is still gated instead of being waved through on overlap.
+
+        The unit is the longer side of either box, not its height: a person
+        lying down is 60 px tall and 400 px long, and measured against 60 px
+        every shift of the box reads as a sprint.
+        """
+        cur_box = current.box
+        delta = None
+        kp = np.asarray(keypoints, dtype=np.float32)
+        ref = np.asarray(current.keypoints, dtype=np.float32)
+        if kp.ndim == 2 and kp.shape == ref.shape and kp.shape[1] >= 3:
+            shared = (kp[:, 2] >= self.min_conf) & (ref[:, 2] >= self.min_conf)
+            if int(shared.sum()) >= 2:
+                delta = (kp[shared, :2] - ref[shared, :2]).mean(axis=0)
+        on_joints = delta is not None
+        if delta is None:
+            delta = (
+                0.5 * ((float(box[0]) + float(box[2])) - (cur_box[0] + cur_box[2])),
+                0.5 * ((float(box[1]) + float(box[3])) - (cur_box[1] + cur_box[3])),
+            )
+        scale = max(
+            float(box[2]) - float(box[0]), float(box[3]) - float(box[1]),
+            cur_box[2] - cur_box[0], cur_box[3] - cur_box[1], 1.0,
+        )
+        return float(math.hypot(float(delta[0]), float(delta[1]))) / scale, on_joints
+
     def update(self, boxes, keypoints, now: float, image_size=None) -> list:
         """Associate this frame's detections, returning one track per detection
         in the order the detections came in (so the caller can zip them)."""
@@ -1296,7 +1361,7 @@ class PoseTracker:
         pairs = []
         for d_index, box in enumerate(boxes):
             for t_index, track in enumerate(self._tracks):
-                score = self._affinity(box, arrays[d_index], track)
+                score = self._affinity(box, arrays[d_index], track, now=now)
                 if score is not None:
                     pairs.append((score, d_index, t_index))
         pairs.sort(reverse=True)

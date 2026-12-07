@@ -45,6 +45,7 @@ import queue
 import threading
 import time
 from concurrent.futures import Future, TimeoutError as FutureTimeout
+from decimal import Decimal, InvalidOperation
 from typing import Optional
 
 import numpy as np
@@ -63,6 +64,7 @@ from plugins.pose_action import (
     ACTION_LABELS_ZH,
     DEFAULT_THRESHOLDS,
     POSTURE_LABELS_ZH,
+    SEGMENT_TRACK_CANDIDATES,
     TEMPORAL_ACTIVITIES,
     PoseFrame,
     PoseTracker,
@@ -369,6 +371,116 @@ TOOLS = [
 
 # ── ROS2 Node (one per instance/topic) ────────────────────────────────────────
 
+from utils.cv2_compat import load_cv2 as _load_cv2
+
+# How long a run of missing ROS stamps is bridged on the header clock before
+# the stream is treated as having genuinely changed time base.
+_STAMP_BRIDGE_S = 1.0
+
+# A clip that restarts is admitted on its first frame, whatever the frame-rate
+# deadline says — but only when the stamps had not stepped back for this long.
+# Stamps that step back all the time (reordered delivery, two publishers on one
+# topic) are not restarts worth a frame each, and wait for the deadline.
+_ROLLBACK_QUIET_S = 1.0
+
+
+# A carried action stays on its live track across short detection gaps only.
+# Past this, whoever the tracker re-acquires under that id is not known to be
+# the person the verdict was about; the label returns with the next verdict.
+_CARRY_MAX_GAP_S = 1.5
+
+# Usable frame rates. Any rate in this range is honoured as given, including a
+# very slow one. Outside it the interval, or a deadline divided by it, stops
+# being an ordinary float: 1e-310 FPS has no representable interval and 1e308
+# FPS overflows the deadline arithmetic. No camera sends 1000 FPS.
+_MIN_FPS = 1e-6
+_MAX_FPS = 1000.0
+
+
+def _load_configured_cv2():
+    """The verified OpenCV module, pinned to one thread (utils/cv2_compat.py).
+
+    Called once, at plugin construction, and the module object is then handed
+    to every node, which decodes and crops with it. The pin itself is a setting
+    of the OpenCV library, so it also covers helpers that import `cv2` on their
+    own; what must never happen is applying it late, from a frame path, to
+    whatever `sys.modules` holds by then — that would race another plugin
+    already inside `imdecode`.
+
+    A module that imports but cannot decode is refused here rather than at the
+    first frame: `load_cv2` falls back to it when the package is half-built and
+    the BSP ships no extension to load instead.
+    """
+    module = _load_cv2(single_thread=True)
+    if not (hasattr(module, "imdecode") and hasattr(module, "IMREAD_COLOR")):
+        raise ImportError("cv2 imported but is unusable (no imdecode/IMREAD_COLOR)")
+    return module
+
+
+def _finite_fps(val, default: float) -> float:
+    """A usable frame rate: `val` when it is one, capped at `_MAX_FPS`;
+    `default` when it is unreadable, not finite, or below `_MIN_FPS`."""
+    try:
+        f = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return float(default)
+    if not (math.isfinite(f) and f >= _MIN_FPS):
+        return float(default)
+    return min(f, _MAX_FPS)
+
+
+def _fps_number(f: float):
+    """An integral rate as `int`, which is what `info` and the schema report."""
+    f = float(f)
+    return int(f) if f.is_integer() else f
+
+
+def _is_exact_zero(raw) -> bool:
+    """Whether `raw` IS zero, as opposed to merely converting to 0.0."""
+    if isinstance(raw, str):
+        try:
+            return Decimal(raw.strip()) == 0
+        except (InvalidOperation, ValueError):
+            return False
+    try:
+        return bool(raw == 0)
+    except Exception:  # noqa: BLE001 — an exotic numeric type: not provably zero
+        return False
+
+
+def _parse_max_stream_fps(raw) -> float:
+    """The per-stream fps ceiling: 0.0 for "no cap", else a rate in
+    [_MIN_FPS, _MAX_FPS].
+
+    Absent, None, "", False and an exact zero mean uncapped. Anything else has
+    to be a usable rate or this raises — including a value that only rounds to
+    zero ("1e-400") or is too small or too large to be a rate at all — because
+    a cap that silently turns itself off is worse than none.
+
+    The cap is a sampling rate in capture time: frames are admitted on a grid
+    of header stamps, so a clip yields the same frames however its delivery
+    jitters or bursts (tests/test_official_integration.py pins this with a
+    frozen processing clock). It is not a wall-clock load ceiling — a replay
+    faster than real time is admitted at this rate per stamped second.
+    """
+    if raw is None or raw is False or (isinstance(raw, str) and raw.strip() == ""):
+        return 0.0
+    if isinstance(raw, bool):
+        raise ValueError(f"invalid max_stream_fps: {raw!r}")
+    try:
+        f = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"invalid max_stream_fps: {raw!r}")
+    if f == 0.0:
+        if not _is_exact_zero(raw):
+            raise ValueError(f"max_stream_fps underflows to zero: {raw!r}")
+        return 0.0
+    if not (math.isfinite(f) and _MIN_FPS <= f <= _MAX_FPS):
+        raise ValueError(
+            f"max_stream_fps must be 0 or within [{_MIN_FPS}, {_MAX_FPS}]: {raw!r}")
+    return f
+
+
 class _PoseNode(Node):
     """Per-topic pose inference node."""
 
@@ -395,8 +507,11 @@ class _PoseNode(Node):
                  gesture_tracker: Optional[GestureEventTracker] = None,
                  publish_gesture_events: bool = True,
                  hand_channel=None, publish_hand_keypoints: str = "off",
-                 hand_gestures=()):
+                 hand_gestures=(), cv2_module=None):
         super().__init__(f"pose_{node_suffix}" if node_suffix else "pose")
+        # The plugin's verified OpenCV module. The worker decodes with this
+        # object and never re-resolves `cv2` (see _load_configured_cv2).
+        self._cv2 = cv2_module
         # Topic-less is a supported mode, as in vop and tts: a card driven only
         # by recognize_by_photo has no camera, but still wants somewhere to
         # publish so the canvas shows the flow.
@@ -410,7 +525,7 @@ class _PoseNode(Node):
         self._confidence = confidence
         self._kpt_confidence = kpt_confidence
         self._max_persons = max(1, int(max_persons))
-        self._fps = fps
+        self._fps = _fps_number(_finite_fps(fps, 12.0))
         self._publish_keypoints = _keypoint_level(publish_keypoints)
         self._publish_bbox = bool(publish_bbox)
         self._publish_overlay = bool(publish_overlay)
@@ -420,7 +535,7 @@ class _PoseNode(Node):
         self._publish_hand_keypoints = _keypoint_level(publish_hand_keypoints)
         #: Which hand shapes to name, or empty for keypoints only.
         self._hand_gestures = tuple(hand_gestures or ())
-        self._frame_interval = 1.0 / max(fps, 0.1)
+        self._frame_interval = 1.0 / self._fps
 
         self._activity_interval_s = float(activity_interval_s)
         self._activity_mode = str(activity_mode or "rolling")
@@ -440,8 +555,7 @@ class _PoseNode(Node):
         self._activity_none_min_span_s = max(0.0, float(activity_none_min_span_s or 0.0))
         self._segment_backend = segment_backend
         self._segment_count = 0
-        self._last_segment_activity = None
-        self._last_segment_carry_gen = None
+        self._segment_carry = None
         self._published_in_gen = 0
         self._published_gen = None
         self._pub_lock = threading.Lock()
@@ -481,12 +595,16 @@ class _PoseNode(Node):
         self._last_prediction: dict = {}
         single_official = (self._max_persons == 1
                            and getattr(classifier, "uses_official_taxonomy", False))
+        seg_mode = (self._segment_backend is not None)
         self._tracker = PoseTracker(
             history_s=classifier.history_s,
             timeout_s=10.0 if single_official else 1.0,
-            centroid_max_travel=4.0 if single_official else 0.8,
+            centroid_max_travel=0.8 if seg_mode else (4.0 if single_official else 0.8),
             min_conf=kpt_confidence,
-            label_hold=label_hold)
+            label_hold=label_hold,
+            max_centroid_speed=2.5 if seg_mode else None)
+        self._live_ref_wh = None
+        self._last_live_track_ids: dict = {}
 
         self._pub = self.create_publisher(String, self._output_topic, _PUB_QOS)
         self._pub_skeleton = self.create_publisher(String, self._skeleton_topic,
@@ -526,9 +644,21 @@ class _PoseNode(Node):
         self._clip_spin: Optional[PoseClipSpin] = None
         self._last_inference_time = 0.0
         self._last_capture_time = None
+        self._last_genuine_header_t = None
+        self._last_genuine_header_ns = None
+        self._last_genuine_header_mono = 0.0
+        self._header_step_s = None
+        self._header_step_cand = None
+        self._last_rollback_mono = 0.0
+        self._frames_since_genuine = 0
+        self._ingress_stream_gen = 0
+        self._ingress_gen_first_mono: dict = {}
+        self._next_capture_deadline = None
+        self._next_mono_deadline = 0.0
         self._capture_clock = None
         self._processed_capture_time = None
         self._processed_capture_clock = None
+        self._processed_stream_gen = 0
         self._detect_count = 0
         self._person_count = 0
         self._last_actions: dict = {}
@@ -540,6 +670,21 @@ class _PoseNode(Node):
         # perception/README.md § "Plugin Concurrency".
         self._lifecycle_lock = threading.RLock()
         self._segment_state_lock = threading.Lock()
+
+    @property
+    def _last_segment_activity(self):
+        carry = getattr(self, "_segment_carry", None)
+        return carry[2] if carry is not None else None
+
+    @_last_segment_activity.setter
+    def _last_segment_activity(self, value) -> None:
+        if value is None:
+            self._segment_carry = None
+        else:
+            prev = getattr(self, "_segment_carry", None)
+            c_gen = prev[0] if prev is not None else None
+            c_tid = prev[1] if prev is not None else None
+            self._segment_carry = (c_gen, c_tid, value)
 
     def request_stop(self) -> None:
         """Signal the worker to wind down without taking the lifecycle lock.
@@ -641,8 +786,9 @@ class _PoseNode(Node):
             seg_buf = getattr(self, "_segment_buffer", None)
             if seg_buf is not None:
                 seg_buf.reset()
-            self._last_segment_activity = None
-            self._last_segment_carry_gen = None
+            self._segment_carry = None
+            self._live_ref_wh = None
+            self._last_live_track_ids = {}
             self._published_in_gen = 0
             self._published_gen = None
             self._last_primary_track_id = 1
@@ -650,6 +796,18 @@ class _PoseNode(Node):
             self._last_posture_conf = 0.0
             self._last_rgb_patch_mono = 0.0
             self._rgb_patch_count = 0
+            self._last_genuine_header_t = None
+            self._last_genuine_header_ns = None
+            self._last_genuine_header_mono = 0.0
+            self._header_step_s = None
+            self._header_step_cand = None
+            self._last_rollback_mono = 0.0
+            self._frames_since_genuine = 0
+            self._ingress_stream_gen = 0
+            self._ingress_gen_first_mono = {}
+            self._processed_stream_gen = 0
+            self._next_capture_deadline = None
+            self._next_mono_deadline = 0.0
             # Drop gesture state with the tracks it belongs to. Keeping it
             # would mean a restart inherits a held gesture and an armed
             # cooldown from before the stop, so the first real gesture after
@@ -664,6 +822,89 @@ class _PoseNode(Node):
             log.info(f"[pose] stopped: {self._input_topic or '(no topic)'}")
             return self._status()
 
+    def _begin_ingress_generation(self, now_mono: float) -> int:
+        """Open a new ingress time base, on the callback thread.
+
+        Taken under the segment state lock, which is also the publication lock:
+        a verdict of the previous time base either finished publishing before
+        this returns or is refused afterwards, never in between. The first
+        ingress time is kept for the worker, which reaches this generation only
+        after whatever it is still processing and must not start the new clip's
+        flush clock from then.
+        """
+        with self._state_lock_or_new():
+            gen = int(getattr(self, "_ingress_stream_gen", 0)) + 1
+            self._ingress_stream_gen = gen
+            # One entry: only the newest generation can still be reset into.
+            self._ingress_gen_first_mono = {gen: float(now_mono)}
+        return gen
+
+    def _state_lock_or_new(self):
+        """The segment state lock, which is also the publication lock."""
+        lock = getattr(self, "_segment_state_lock", None)
+        return lock if lock is not None else threading.Lock()
+
+    def _reset_stream_state(self, first_ingress_mono: float = 0.0) -> None:
+        """Worker only: forget everything learned on the previous time base."""
+        with self._state_lock_or_new():
+            self._tracker.reset()
+            if self._gesture_tracker is not None:
+                self._gesture_tracker.reset()
+            if self._hand_channel is not None:
+                self._hand_channel.reset()
+            seg_buf = getattr(self, "_segment_buffer", None)
+            if seg_buf is not None:
+                seg_buf.reset(first_ingress_mono=first_ingress_mono)
+            self._last_prediction = {}
+            self._last_actions = {}
+            self._segment_carry = None
+            self._live_ref_wh = None
+            self._last_live_track_ids = {}
+            self._published_in_gen = 0
+            self._published_gen = None
+            self._last_rgb_patch_mono = 0.0
+            self._rgb_patch_count = 0
+
+    def _sync_stream_generation(self) -> int:
+        """Worker only: move onto the current ingress generation, return it.
+
+        Run when a packet is dequeued — before decoding, which can fail — and
+        whenever a flush is considered, so the retired clip's tracks, carry and
+        buffered observations are gone as soon as the worker next runs rather
+        than after the new clip's first successful pose inference. The buffer
+        restarts from the time the new generation was first seen at ingress.
+        """
+        with self._state_lock_or_new():
+            cur = int(getattr(self, "_ingress_stream_gen", 0))
+            first_mono = float(
+                (getattr(self, "_ingress_gen_first_mono", None) or {}).get(cur) or 0.0)
+        if cur != int(getattr(self, "_processed_stream_gen", 0)):
+            self._reset_stream_state(first_mono)
+            self._processed_capture_time = None
+            self._processed_capture_clock = None
+            self._processed_stream_gen = cur
+        return cur
+
+    def _drop_carry(self, expected) -> None:
+        """Clear the carried action, unless a newer verdict replaced it meanwhile."""
+        with self._state_lock_or_new():
+            if getattr(self, "_segment_carry", None) is expected:
+                self._segment_carry = None
+
+    def _segment_job_stale(self, seg_gen, ingress_gen) -> bool:
+        """True once a segment flush no longer describes the live clip.
+
+        Two independent clocks can retire it: the buffer generation (the worker
+        reset the segment) and the ingress generation (a rollback was received,
+        or a frame on the other capture clock admitted, which the worker has
+        not necessarily reached yet).
+        """
+        seg_buf = getattr(self, "_segment_buffer", None)
+        if seg_buf is not None and seg_gen is not None and seg_buf.generation != seg_gen:
+            return True
+        return (ingress_gen is not None
+                and int(ingress_gen) != int(getattr(self, "_ingress_stream_gen", 0)))
+
     def _image_cb(self, msg: CompressedImage):
         stop_ev = getattr(self, "_stop_event", None)
         if stop_ev is not None and stop_ev.is_set():
@@ -676,17 +917,142 @@ class _PoseNode(Node):
         sec, nsec = getattr(stamp, "sec", None), getattr(stamp, "nanosec", None)
         stamped = (type(sec) is int and type(nsec) is int and sec >= 0
                    and 0 <= nsec < 1000000000 and sec + nsec > 0)
-        capture_time = float(sec) + nsec / 1e9 if stamped else now
-        clock = "header" if stamped else "ingress_monotonic"
-        if stamped and self._capture_clock == clock and self._last_capture_time is not None:
-            gap = capture_time - self._last_capture_time
-            if 0 <= gap < self._frame_interval - 1e-9:
+        prev_clock = self._capture_clock
+        gen_opened = restart_now = False
+        if stamped:
+            # Genuine stamps are ordered as exact integer nanoseconds. Float
+            # seconds cannot: at epoch scale a double resolves ~240 ns, and a
+            # replay restart can roll the clock back by less than any epsilon
+            # wide enough to absorb that. The comparison is against the last
+            # genuine stamp *received*, admitted or not, so a restart that
+            # lands behind a throttled frame is still seen.
+            hdr_ns = sec * 1000000000 + nsec
+            hdr_t = float(sec) + nsec / 1e9
+            prev_ns = getattr(self, "_last_genuine_header_ns", None)
+            if prev_ns is not None and hdr_ns < prev_ns:
+                # A restarted clip. The previous one is retired here, at
+                # receipt, not when a frame of the new one is admitted: this
+                # frame may be throttled, and on a partly stamped stream every
+                # stamped frame can be, so waiting for an admitted one could
+                # mean waiting for ever while the old clip keeps publishing.
+                # The capture schedule is dropped with it. The new clip's first
+                # frame is admitted at once when this is the first step back in
+                # `_ROLLBACK_QUIET_S`; otherwise it takes the monotonic deadline
+                # below, so stamps that keep stepping back cannot outrun the
+                # fps cap by more than that one frame.
+                last_rb = getattr(self, "_last_rollback_mono", 0.0)
+                restart_now = last_rb <= 0.0 or now - last_rb >= _ROLLBACK_QUIET_S
+                self._last_rollback_mono = now
+                self._begin_ingress_generation(now)
+                gen_opened = True
+                self._header_step_s = None
+                self._header_step_cand = None
+                self._last_capture_time = None
+                self._next_capture_deadline = None
+            elif prev_ns is not None and hdr_ns > prev_ns:
+                # Source cadence: the stamp advance per delivered frame, from
+                # genuine stamps only. Unstamped frames in between are counted,
+                # never timed, which is what makes it immune to delivery jitter.
+                # A sample well above the current cadence is believed only once
+                # it repeats: frames lost in transport are not counted, so one
+                # gap inflates one sample, and bridging on it would stamp the
+                # next frames up to a second into the future.
+                span_s = (hdr_ns - prev_ns) / 1e9
+                if span_s <= _STAMP_BRIDGE_S:
+                    cand = span_s / float(getattr(self, "_frames_since_genuine", 0) + 1)
+                    step_s = getattr(self, "_header_step_s", None)
+                    last_cand = getattr(self, "_header_step_cand", None)
+                    if (step_s is None or cand <= 1.25 * step_s
+                            or (last_cand is not None
+                                and abs(cand - last_cand) <= 0.25 * last_cand)):
+                        self._header_step_s = cand
+                    self._header_step_cand = cand
+            self._last_genuine_header_ns = hdr_ns
+            self._last_genuine_header_t = hdr_t
+            self._last_genuine_header_mono = now
+            self._frames_since_genuine = 0
+            capture_time = hdr_t
+            clock = "header"
+        else:
+            missed = getattr(self, "_frames_since_genuine", 0) + 1
+            self._frames_since_genuine = missed
+            last_gen_t = getattr(self, "_last_genuine_header_t", None)
+            last_gen_m = getattr(self, "_last_genuine_header_mono", 0.0)
+            if (
+                prev_clock == "header"
+                and last_gen_t is not None
+                and last_gen_m > 0.0
+                and 0.0 <= now - last_gen_m <= _STAMP_BRIDGE_S
+            ):
+                # An isolated missing stamp stays on the header clock, at the
+                # time its place in the source cadence implies. Arrival time is
+                # the estimate only until two genuine stamps have fixed the
+                # cadence: a delayed delivery would otherwise move the frame
+                # across an admission deadline and cost the stream a slot.
+                step_s = getattr(self, "_header_step_s", None)
+                ahead = (missed * step_s) if step_s is not None else (now - last_gen_m)
+                capture_time = last_gen_t + min(max(ahead, 0.0), _STAMP_BRIDGE_S)
+                clock = "header"
+            else:
+                capture_time = now
+                clock = "ingress_monotonic"
+
+        prev_m = getattr(self, "_next_mono_deadline", 0.0)
+        if self._last_inference_time <= 0.0:
+            due_m = 0.0
+        elif prev_m > 0.0:
+            due_m = min(prev_m, self._last_inference_time + self._frame_interval)
+        else:
+            due_m = self._last_inference_time + self._frame_interval
+
+        if clock == "header" and prev_clock == "header" and self._last_capture_time is not None:
+            due = getattr(self, "_next_capture_deadline", None)
+            eff_due = due if due is not None else (self._last_capture_time + self._frame_interval)
+            if capture_time < eff_due - 1e-9:
                 return
-        elif not stamped and now - self._last_inference_time < self._frame_interval:
-            return
+            emit_t = capture_time if capture_time > self._last_capture_time else (self._last_capture_time + 1e-4)
+            if due is not None:
+                steps = int(math.floor((emit_t - due) / self._frame_interval + 1e-9)) + 1
+                next_due = due + max(1, steps) * self._frame_interval
+                if next_due <= emit_t + 1e-9:
+                    next_due += self._frame_interval
+            else:
+                next_due = emit_t + self._frame_interval
+            self._next_capture_deadline = next_due
+        elif clock == "header":
+            # First header-clock frame of a time base: the stream's first, a
+            # switch from the ingress clock, or the first after a rollback.
+            if (prev_clock is not None and not restart_now
+                    and due_m > 0.0 and now < due_m - 1e-9):
+                return
+            emit_t = capture_time
+            self._next_capture_deadline = emit_t + self._frame_interval
+        else:
+            if due_m > 0.0 and now < due_m - 1e-9:
+                return
+            emit_t = capture_time
+            self._next_capture_deadline = None
+
+        # This frame is admitted. A capture-clock switch makes it the first
+        # frame of a new time base, opened here at ingress like a rollback is
+        # above, so a flush of the previous clip that is still computing cannot
+        # publish once the new clip has begun.
+        if prev_clock is not None and clock != prev_clock and not gen_opened:
+            self._begin_ingress_generation(now)
+
+        next_m = (due_m + self._frame_interval) if due_m > 0.0 else (now + self._frame_interval)
+        if next_m <= now + 1e-9:
+            next_m = now + self._frame_interval
+        self._next_mono_deadline = next_m
         self._last_inference_time = now
-        self._last_capture_time, self._capture_clock = capture_time, clock
-        queued = (msg.data, capture_time, clock, now) if seg_buf is not None else (msg.data, capture_time, clock)
+        self._last_capture_time, self._capture_clock = emit_t, clock
+        cur_sgen = getattr(self, "_ingress_stream_gen", 0)
+        if seg_buf is not None:
+            queued = (msg.data, emit_t, clock, now, cur_sgen)
+        elif cur_sgen > 0:
+            queued = (msg.data, emit_t, clock, None, cur_sgen)
+        else:
+            queued = (msg.data, emit_t, clock)
         # Drop the old frame if the queue is full (no backpressure).
         try:
             self._frame_queue.put_nowait(queued)
@@ -736,11 +1102,23 @@ class _PoseNode(Node):
             except Exception as error:
                 log.warning(f"[pose] segment stop flush failed: {error}")
 
-    def _process_frame(self, jpeg_bytes, capture_time, capture_clock, ingress_mono=None):
+    def _process_frame(self, jpeg_bytes, capture_time, capture_clock, ingress_mono=None, stream_gen=None):
         """Release the decoded frame and outputs before waiting for the next JPEG."""
-        import cv2
+        cv2 = getattr(self, "_cv2", None)
+        if cv2 is None:
+            # Only a node built without a plugin (no `cv2_module`) gets here.
+            cv2 = self._cv2 = _load_configured_cv2()
         from plugins.vision_runtime import decode_poses
 
+        # A packet belongs to the ingress generation it was admitted in. Once a
+        # rollback or clock switch has opened a newer one, this frame is the
+        # previous clip's: it must not be tracked, buffered or published, and
+        # in particular must not go out carrying that clip's action. Checked
+        # on dequeue (which also retires the old clip's state before a decode
+        # can fail), after pose inference, and under the publication lock.
+        pkt_gen = 0 if stream_gen is None else int(stream_gen)
+        if self._sync_stream_generation() != pkt_gen:
+            return
         started = time.time()
         frame = cv2.imdecode(np.frombuffer(jpeg_bytes, np.uint8), cv2.IMREAD_COLOR)
         if frame is None:
@@ -749,7 +1127,11 @@ class _PoseNode(Node):
         outputs, meta = self._model.infer(frame)
         boxes, scores, keypoints = decode_poses(outputs, meta, self._confidence)
         pose_ms = (time.perf_counter() - t_pose0) * 1000.0
-        self._accept_capture_time(capture_time, capture_clock)
+        if pkt_gen != int(getattr(self, "_ingress_stream_gen", 0)):
+            return
+        self._accept_capture_time(capture_time, capture_clock, stream_gen=stream_gen,
+                                  ingress_mono=ingress_mono)
+        persons = self._describe(boxes, scores, keypoints, frame, capture_time)
         if self._segment_buffer is not None:
             is_gpu = bool(getattr(self._segment_backend, "is_gpu_accelerated", False))
             self._segment_buffer.set_gpu_fast_mode(is_gpu)
@@ -766,10 +1148,15 @@ class _PoseNode(Node):
                 from plugins.official_segment import make_dual_roi_patch
                 with_ctx = (self._rgb_patch_count % 3 == 0)
                 rgb_patch = make_dual_roi_patch(
-                    frame, boxes, scores, keypoints, crop_hw=crop_hw, with_ctx=with_ctx
+                    frame, boxes, scores, keypoints, crop_hw=crop_hw, with_ctx=with_ctx,
+                    with_det_idx=True, cv2_module=cv2,
                 )
                 self._last_rgb_patch_mono = mono_now
                 self._rgb_patch_count += 1
+            # Every candidate the live tracker associated on this frame, not just
+            # the published ones: the segment backend picks its primary among the
+            # same best detections and must be able to name its live track.
+            live_track_ids = dict(self._last_live_track_ids)
             self._segment_buffer.record_observation(
                 capture_time,
                 max(mono_now, time.monotonic()),
@@ -779,13 +1166,24 @@ class _PoseNode(Node):
                 frame.shape[:2],
                 rgb_patch=rgb_patch,
                 pose_ms=pose_ms,
+                live_track_ids=live_track_ids,
             )
-        persons = self._describe(boxes, scores, keypoints, frame, capture_time)
-        self._publish(persons, frame, started)
+        with self._state_lock_or_new():
+            # Atomic with a rollback arriving on the callback thread: either
+            # this frame is out before the new clip opens, or it is not sent.
+            if pkt_gen != int(getattr(self, "_ingress_stream_gen", 0)):
+                return
+            self._publish(persons, frame, started)
 
     def _maybe_flush_segment(self, *, force_on_stop: bool = False, allow_quiet: bool = True) -> None:
         if self._segment_backend is None or self._segment_buffer is None:
             return
+        # The buffer holds the time base this worker last accepted. Once ingress
+        # has opened a newer one those observations are the previous clip's:
+        # they are dropped here rather than flushed — on stop as well — and
+        # every job carries its ingress generation so one already in flight is
+        # refused at publish.
+        job_gen = self._sync_stream_generation()
         if force_on_stop:
             popped = self._segment_buffer.pop_for_flush_with_gen(
                 time.monotonic(),
@@ -794,7 +1192,8 @@ class _PoseNode(Node):
                 allow_quiet=allow_quiet,
             )
             if popped is not None:
-                self._run_segment_verdict(popped[0], popped[1], popped[2], popped[3])
+                self._run_segment_verdict(popped[0], popped[1], popped[2], popped[3],
+                                          ingress_gen=job_gen)
             return
         use_async = self._seg_thread is not None and self._seg_thread.is_alive()
         if use_async:
@@ -811,10 +1210,11 @@ class _PoseNode(Node):
             return
         if use_async:
             with self._seg_lock:
-                self._seg_pending = popped
+                self._seg_pending = tuple(popped) + (job_gen,)
             self._seg_event.set()
             return
-        self._run_segment_verdict(popped[0], popped[1], popped[2], popped[3])
+        self._run_segment_verdict(popped[0], popped[1], popped[2], popped[3],
+                                  ingress_gen=job_gen)
 
     def _segment_worker(self) -> None:
         """Background action+RGB worker so CPU ORT never stalls GPU pose ingestion."""
@@ -834,6 +1234,7 @@ class _PoseNode(Node):
                     job[0], job[1],
                     job[2] if len(job) >= 3 else None,
                     job[3] if len(job) >= 4 else None,
+                    ingress_gen=job[4] if len(job) >= 5 else None,
                 )
             except Exception as error:
                 if self._segment_buffer is not None:
@@ -851,13 +1252,20 @@ class _PoseNode(Node):
                     self._seg_busy = False
                 del job
 
-    def _run_segment_verdict(self, records: list, trigger: str, seg_gen=None, obs_seq=None) -> None:
+    def _run_segment_verdict(self, records: list, trigger: str, seg_gen=None, obs_seq=None,
+                             ingress_gen=None) -> None:
+        # Checked three times on purpose: before inference (do not spend a
+        # flush on a clip that is already over), after it, and again under the
+        # publication lock, which is the only one of the three that is atomic
+        # with a rollback arriving on the callback thread.
+        if self._segment_job_stale(seg_gen, ingress_gen):
+            return
         started = time.perf_counter()
         result = self._segment_backend.recognize_segment(records, trigger=trigger)
         done_mono = time.monotonic()
         infer_ms = round((time.perf_counter() - started) * 1000.0, 2)
         seg_buf = self._segment_buffer
-        if seg_buf is not None and seg_gen is not None and seg_buf.generation != seg_gen:
+        if self._segment_job_stale(seg_gen, ingress_gen):
             return
         if result is None:
             if seg_buf is not None:
@@ -933,12 +1341,20 @@ class _PoseNode(Node):
         scores = result["scores"]
         kpts = result["keypoints"]
         persons = []
+        has_live_ids = bool(result.get("has_live_track_ids", False))
+        live_tid = result.get("primary_track_id")
+        if has_live_ids:
+            pub_track_id = int(live_tid) if live_tid is not None else 0
+            can_carry = (live_tid is not None)
+        else:
+            pub_track_id = int(self._last_primary_track_id or 1)
+            can_carry = True
         if len(boxes) > 0:
             box = boxes[0]
             cx = (float(box[0]) + float(box[2])) / 2.0
             cy = (float(box[1]) + float(box[3])) / 2.0
             persons.append({
-                "id": int(self._last_primary_track_id or 1),
+                "id": pub_track_id,
                 "score": round(float(scores[0]), 2),
                 "box": [float(v) for v in box],
                 "keypoints": kpts[0],
@@ -951,12 +1367,15 @@ class _PoseNode(Node):
                     "evidence": evidence,
                 },
             })
-        state_lock = getattr(self, "_segment_state_lock", None)
-        if state_lock is None:
-            state_lock = threading.Lock()
-        with state_lock:
-            if seg_buf is not None and seg_gen is not None and seg_buf.generation != seg_gen:
+        with self._state_lock_or_new():
+            if self._segment_job_stale(seg_gen, ingress_gen):
                 return
+            if not can_carry:
+                # The winning actor has no live track on its own last frame, so
+                # nothing ties a carried action to a person any more. Dropping
+                # it is the safe side: the id it was keyed to can belong to
+                # whoever the live tracker is following now.
+                self._segment_carry = None
             self._publish(persons, emit_gestures=False, publish_skeleton=False, count_frame=False)
             # Update segment state & published count ONLY after ROS publish succeeds for the same generation.
             if seg_buf is not None:
@@ -982,24 +1401,21 @@ class _PoseNode(Node):
                 # published verdicts once obs_span_s >= 0.75s so Flush #2+ wins ties).
                 if act and obs_count >= 2 and obs_span_s >= carry_min_s:
                     if is_none:
-                        self._last_segment_activity = None
-                        self._last_segment_carry_gen = None
-                    else:
-                        self._last_segment_activity = result.get("activity")
-                        self._last_segment_carry_gen = cur_gen
+                        self._segment_carry = None
+                    elif can_carry:
+                        self._segment_carry = (cur_gen, pub_track_id, result.get("activity"))
                 elif (
                     act
+                    and can_carry
                     and trigger not in ("live_segment", "live_segment_ske")
                     and self._published_in_gen >= 2
                     and not is_none
                     and obs_count >= 2
                     and obs_span_s >= 0.75
                 ):
-                    self._last_segment_activity = result.get("activity")
-                    self._last_segment_carry_gen = cur_gen
-            elif act and trigger not in ("live_segment", "live_segment_ske") and not is_none:
-                self._last_segment_activity = result.get("activity")
-                self._last_segment_carry_gen = cur_gen
+                    self._segment_carry = (cur_gen, pub_track_id, result.get("activity"))
+            elif act and can_carry and trigger not in ("live_segment", "live_segment_ske") and not is_none:
+                self._segment_carry = (cur_gen, pub_track_id, result.get("activity"))
             self._last_prediction = evidence
             self._segment_count += 1
             self._last_actions = {
@@ -1010,7 +1426,7 @@ class _PoseNode(Node):
 
     # ── payload construction ─────────────────────────────────────────────
 
-    def _accept_capture_time(self, timestamp, clock):
+    def _accept_capture_time(self, timestamp, clock, stream_gen=None, ingress_mono=None):
         """Called by the worker only; reset histories on a replay/clock discontinuity.
 
         A new clip with increasing timestamps still requires a fresh node/stop.
@@ -1018,29 +1434,26 @@ class _PoseNode(Node):
         """
         if not math.isfinite(timestamp):
             raise ValueError("nonfinite capture timestamp")
-        if self._processed_capture_time is not None and (
-                clock != self._processed_capture_clock or timestamp <= self._processed_capture_time):
-            state_lock = getattr(self, "_segment_state_lock", None)
-            if state_lock is None:
-                state_lock = threading.Lock()
-            with state_lock:
-                self._tracker.reset()
-                if self._gesture_tracker is not None:
-                    self._gesture_tracker.reset()
-                if self._hand_channel is not None:
-                    self._hand_channel.reset()
-                seg_buf = getattr(self, "_segment_buffer", None)
-                if seg_buf is not None:
-                    seg_buf.reset()
-                self._last_prediction = {}
-                self._last_actions = {}
-                self._last_segment_activity = None
-                self._last_segment_carry_gen = None
-                self._published_in_gen = 0
-                self._published_gen = None
-                self._last_rgb_patch_mono = 0.0
-                self._rgb_patch_count = 0
+        cur_sgen = 0 if stream_gen is None else int(stream_gen)
+        prev_sgen = getattr(self, "_processed_stream_gen", 0)
+        gen_changed = cur_sgen != prev_sgen
+        if gen_changed or (self._processed_capture_time is not None and (
+                clock != self._processed_capture_clock
+                or timestamp <= self._processed_capture_time)):
+            # The segment's flush clock starts where the new time base began at
+            # ingress. This frame is not necessarily its first — the one-slot
+            # queue overwrites — and the worker gets here a queue wait plus a
+            # pose inference later; starting the clock now would push the first
+            # multimodal flush past the end of a two-second clip.
+            first_mono = 0.0
+            if gen_changed:
+                first_mono = float(
+                    (getattr(self, "_ingress_gen_first_mono", None) or {}).get(cur_sgen) or 0.0)
+            if first_mono <= 0.0 and ingress_mono is not None:
+                first_mono = float(ingress_mono)
+            self._reset_stream_state(first_mono)
         self._processed_capture_time, self._processed_capture_clock = timestamp, clock
+        self._processed_stream_gen = cur_sgen
 
     def _describe(self, boxes, scores, keypoints, frame, now_wall: float) -> list:
         """Associate, classify, and build one record per person.
@@ -1048,25 +1461,56 @@ class _PoseNode(Node):
         The tracker is fed in confidence order and capped at `max_persons`, so
         the people dropped on a crowded frame are the least certain ones rather
         than whichever happened to be decoded first.
+
+        Segment mode associates up to `SEGMENT_TRACK_CANDIDATES` detections
+        even when it publishes one. A person the tracker never sees has no
+        track of their own, so the first time they outscore the actor they are
+        matched to the actor's — and take the carried action with the id.
+        Publication is still limited to `max_persons`.
         """
         order = np.argsort(np.asarray(scores, dtype=np.float32))[::-1]
-        order = order[:self._max_persons]
+        seg_mode = self._segment_backend is not None
+        order = order[:max(self._max_persons, SEGMENT_TRACK_CANDIDATES) if seg_mode
+                      else self._max_persons]
         boxes = [boxes[i] for i in order]
         kept_scores = [float(scores[i]) for i in order]
         kept_keypoints = [keypoints[i] for i in order]
 
         height, width = frame.shape[:2] if hasattr(frame, "shape") else (0, 0)
+        track_boxes, track_keypoints, track_size = boxes, kept_keypoints, (width, height)
+        if seg_mode and width > 0 and height > 0:
+            # Live association in one coordinate frame, as the segment tracker
+            # does: a mid-clip resolution change otherwise looks like a jump of
+            # several body heights and re-ids a stationary actor. Tracker input
+            # only — what is published stays in source-frame pixels.
+            ref_wh = self._live_ref_wh
+            if ref_wh is None:
+                self._live_ref_wh = (int(width), int(height))
+            elif ref_wh != (int(width), int(height)):
+                sx, sy = ref_wh[0] / float(width), ref_wh[1] / float(height)
+                track_boxes = [[float(b[0]) * sx, float(b[1]) * sy,
+                                float(b[2]) * sx, float(b[3]) * sy] for b in boxes]
+                track_keypoints = []
+                for kp in kept_keypoints:
+                    scaled = np.array(kp, dtype=np.float32, copy=True)
+                    scaled[..., 0] *= sx
+                    scaled[..., 1] *= sy
+                    track_keypoints.append(scaled)
+                track_size = ref_wh
         # The tracker's clock is the frame's, not the wall's: every temporal
         # threshold in pose_action is in seconds of video. The frame size goes
         # with it because a learned backend normalises the skeleton by the
         # frame, and cannot derive that from the keypoints.
-        tracks = self._tracker.update(boxes, kept_keypoints, now_wall,
-                                      image_size=(width, height))
+        tracks = self._tracker.update(track_boxes, track_keypoints, now_wall,
+                                      image_size=track_size)
+        if seg_mode:
+            self._last_live_track_ids = {
+                int(det): int(track.id) for det, track in zip(order, tracks)}
         half_w, half_h = max(width / 2.0, 1.0), max(height / 2.0, 1.0)
 
         persons = []
-        for track, box, score, kpts in zip(tracks, boxes, kept_scores,
-                                           kept_keypoints):
+        published = list(zip(order, tracks, boxes, kept_scores, kept_keypoints))
+        for det_orig, track, box, score, kpts in published[:self._max_persons]:
             # The learned backend is throttled, the geometry is not. Its
             # window is 2.5 s, so two runs one frame apart share 97% of their
             # input and cost 20 ms each; measured on Orin 6 with three people,
@@ -1093,12 +1537,32 @@ class _PoseNode(Node):
             elif self._segment_backend is None and track.activity is not None:
                 verdict["activity"] = track.activity
             if self._segment_backend is not None:
-                seg_buf = getattr(self, "_segment_buffer", None)
-                carry_gen = getattr(self, "_last_segment_carry_gen", None)
-                if seg_buf is not None and carry_gen is not None and seg_buf.generation != carry_gen:
-                    self._last_segment_activity = None
-                    self._last_segment_carry_gen = None
-                verdict["activity"] = getattr(self, "_last_segment_activity", None)
+                carry = getattr(self, "_segment_carry", None)
+                if carry is not None:
+                    c_gen, c_tid, c_act = carry
+                    seg_buf = getattr(self, "_segment_buffer", None)
+                    if seg_buf is not None and c_gen is not None and seg_buf.generation != c_gen:
+                        self._drop_carry(carry)
+                        verdict["activity"] = None
+                    elif c_tid is None:
+                        verdict["activity"] = c_act
+                    elif int(track.id) != int(c_tid):
+                        verdict["activity"] = None
+                    elif (len(track.history) < 2
+                          or now_wall - track.history[-2].t > max(
+                              _CARRY_MAX_GAP_S, 3.0 * getattr(self, "_frame_interval", 0.0))):
+                        # The id is back after a gap the tracker bridged on
+                        # position alone (its timeout here is 10 s). That is
+                        # not evidence it is the same person, so the action is
+                        # withheld until a verdict says so again. A stream
+                        # slower than the limit is not a gap: three of its own
+                        # frame intervals count as one.
+                        self._drop_carry(carry)
+                        verdict["activity"] = None
+                    else:
+                        verdict["activity"] = c_act
+                else:
+                    verdict["activity"] = None
             # Hysteresis, per person, per channel. Every threshold here is a
             # cliff and at the boundaries the raw answer flips on every frame —
             # a label alternating twelve times a second is worse than a stable
@@ -1134,6 +1598,7 @@ class _PoseNode(Node):
             persons.append({
                 "track": track,
                 "id": track.id,
+                "det_index": int(det_orig),
                 "score": round(score, 2),
                 "box": [float(v) for v in box],
                 "keypoints": kpts,
@@ -1522,13 +1987,23 @@ class PosePerceptionPlugin:
     PREFIX = "pose"
 
     def __init__(self, plugin_cfg: dict, namespace: str, executor):
+        # First, and allowed to raise: OpenCV is resolved and pinned to one
+        # thread before this plugin can start a worker, and a broken install
+        # fails construction (main.py logs it, or aborts under `pose_only`)
+        # instead of surfacing on the first frame of a clip.
+        self._cv2 = _load_configured_cv2()
         self._namespace = namespace
         self._executor = executor
         # Kept whole for the image-source helpers, which read image_roots and
         # max_image_bytes straight from it (plugins/image_input.py).
         self._plugin_cfg = dict(plugin_cfg or {})
         self._confidence = float(plugin_cfg.get("confidence", 0.4))
-        self._fps = int(plugin_cfg.get("fps", 12))
+        self._fps = _fps_number(_finite_fps(plugin_cfg.get("fps", 12), 12.0))
+        # Hard ceiling on every instance's fps, including one requested through
+        # `config`. Absent or 0 means uncapped; anything else must be a usable
+        # rate or construction fails — a cap that silently turns itself off is
+        # worse than no cap, because the config still says it is there.
+        self._max_stream_fps = _parse_max_stream_fps(plugin_cfg.get("max_stream_fps", 0.0))
         self._kpt_confidence = float(
             plugin_cfg.get("kpt_confidence", DEFAULT_THRESHOLDS["kpt_confidence"]))
         self._max_persons = int(plugin_cfg.get("max_persons", 5))
@@ -1663,9 +2138,13 @@ class PosePerceptionPlugin:
 
     def _merged_config(self, node_key: str) -> dict:
         icfg = self._instance_configs.get(node_key, {})
+        req_fps = _finite_fps(icfg.get("fps", self._fps), self._fps)
+        if self._max_stream_fps > 0.0:
+            req_fps = min(req_fps, self._max_stream_fps)
+        req_fps_val = _fps_number(req_fps)
         merged = {
             "confidence": float(icfg.get("confidence", self._confidence)),
-            "fps": int(icfg.get("fps", self._fps)),
+            "fps": req_fps_val,
             "kpt_confidence": float(icfg.get("kpt_confidence", self._kpt_confidence)),
             "max_persons": int(icfg.get("max_persons", self._max_persons)),
             "publish_keypoints": (_keypoint_level(icfg["publish_keypoints"])
@@ -1903,6 +2382,17 @@ class PosePerceptionPlugin:
 
     # ── engine ───────────────────────────────────────────────────────────
 
+    def _cv2_module(self):
+        """The OpenCV module verified and configured in `__init__`.
+
+        The fallback exists only for an instance assembled without `__init__`;
+        in the running service the attribute is always set before any worker.
+        """
+        module = getattr(self, "_cv2", None)
+        if module is None:
+            module = self._cv2 = _load_configured_cv2()
+        return module
+
     def _ensure_model(self):
         if self._model is not None:
             return
@@ -1910,33 +2400,13 @@ class PosePerceptionPlugin:
             if self._model is not None:
                 return
 
-            # Fix the broken system cv2 on some Jetson BSPs (circular import in
-            # mat_wrapper) and stub imshow for headless containers. ultralytics
-            # is not in this path at all — the engine runs through
-            # utils.tensorrt_runtime — but the letterbox and decode use cv2.
-            # Lifted from plugins/vop.py; same images, same breakage.
-            try:
-                import cv2
-                _ = cv2.IMREAD_COLOR
-            except (ImportError, AttributeError):
-                import importlib.util
-                import sys as _sys
-                import glob as _glob
-                candidates = _glob.glob(
-                    "/usr/lib/python*/dist-packages/cv2/python-*/cv2.cpython-*.so")
-                if candidates:
-                    spec = importlib.util.spec_from_file_location("cv2", candidates[0])
-                    module = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(module)
-                    _sys.modules["cv2"] = module
-                    import cv2
-                else:
-                    import cv2  # let it fail naturally
-
-            if not hasattr(cv2, 'imshow'):
-                cv2.imshow = lambda *a, **k: None
-                cv2.waitKey = lambda *a, **k: 0
-                cv2.destroyAllWindows = lambda *a, **k: None
+            # The letterbox and decode use cv2 (ultralytics is not in this path
+            # at all — the engine runs through utils.tensorrt_runtime). The
+            # broken-BSP workaround and the headless stubs live in
+            # utils.cv2_compat and already ran at construction; a second,
+            # private copy of that loader here could publish a replacement
+            # module that nothing had configured.
+            self._cv2_module()
 
             _cpu_onnx = os.environ.get("POSE_CPU_ONNX_PATH", "").strip()
             if _cpu_onnx:
@@ -2033,7 +2503,7 @@ class PosePerceptionPlugin:
         except BadInput as error:
             return error.as_result()
 
-        import cv2
+        cv2 = self._cv2_module()
 
         started = time.time()
         frame = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
@@ -2317,6 +2787,7 @@ class PosePerceptionPlugin:
                 hand_channel=self._hand_channel_for(merged),
                 publish_hand_keypoints=merged["publish_hand_keypoints"],
                 hand_gestures=merged["gesture_whitelist"],
+                cv2_module=self._cv2_module(),
             )
             try:
                 status = node.start()
@@ -2876,7 +3347,7 @@ class PosePerceptionPlugin:
         if "confidence" in cfg:
             self._confidence = float(cfg["confidence"])
         if "fps" in cfg:
-            self._fps = int(cfg["fps"])
+            self._fps = _fps_number(_finite_fps(cfg["fps"], self._fps))
         if "kpt_confidence" in cfg:
             self._kpt_confidence = float(cfg["kpt_confidence"])
         # The fall thresholds reach a node through _merged_config, which falls

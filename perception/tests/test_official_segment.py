@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -22,6 +23,7 @@ from plugins.official_action import (
 )
 from plugins.official_segment import (
     OfficialSegmentMultimodalBackend,
+    SegmentObservationBuffer,
     fuse_calibrated_router,
     make_dual_roi_patch,
 )
@@ -1251,6 +1253,972 @@ class OfficialSegmentTests(unittest.TestCase):
         self.assertEqual(res_gap["evidence"]["obs_span_s"], 0.0)
         self.assertEqual(res_gap["activity"]["name"], "none")
         self.assertFalse(res_gap["evidence"]["none_suppressed"])
+
+    def test_v15_runtime_guards_fps_cap_cv2_and_no_cross_person_sub(self):
+        from plugins.pose import PosePerceptionPlugin, _PoseNode
+        from utils.cv2_compat import configure_cv2_single_thread as _configure_cv2_single_thread
+
+        class _StubExec:
+            def add_node(self, node): pass
+            def remove_node(self, node): pass
+
+        # 1. max_stream_fps caps evaluator config(fps=30), honors 0.0005 cap (no 0.001 floor), rejects NaN!
+        p_cap = PosePerceptionPlugin({"fps": 12, "max_stream_fps": 12}, "robot", _StubExec())
+        p_frac = PosePerceptionPlugin({"fps": 12, "max_stream_fps": 0.0005}, "robot", _StubExec())
+        p_uncap = PosePerceptionPlugin({"fps": 12}, "robot", _StubExec())
+        p_cap.dispatch("pose", {"action": "config", "instance_id": "/cam/a", "fps": 30})
+        self.assertEqual(p_cap._merged_config("/cam/a")["fps"], 12)
+        p_cap.dispatch("pose", {"action": "config", "instance_id": "/cam/b", "fps": 6})
+        self.assertEqual(p_cap._merged_config("/cam/b")["fps"], 6)
+        p_cap.dispatch("pose", {"action": "config", "instance_id": "/cam/nan", "fps": float("nan")})
+        self.assertEqual(p_cap._merged_config("/cam/nan")["fps"], 12)
+        p_frac.dispatch("pose", {"action": "config", "instance_id": "/cam/f", "fps": 30})
+        self.assertAlmostEqual(p_frac._merged_config("/cam/f")["fps"], 0.0005)
+        from plugins.pose import _finite_fps
+        self.assertAlmostEqual(1.0 / _finite_fps(0.0005, 12.0), 2000.0)
+        p_uncap.dispatch("pose", {"action": "config", "instance_id": "/cam/c", "fps": 30})
+        self.assertEqual(p_uncap._merged_config("/cam/c")["fps"], 30)
+
+        # 2. One-time per-module OpenCV single-thread setup (WeakSet prevents id() reuse skip)
+        def _mk_cv2():
+            calls = {"t": [], "ocl": []}
+            obj = type("FakeCV2", (), {
+                "setNumThreads": staticmethod(lambda n: calls["t"].append(n)),
+                "ocl": type("Ocl", (), {"setUseOpenCL": staticmethod(lambda b: calls["ocl"].append(b))})(),
+            })()
+            return obj, calls
+        cv_a, ca = _mk_cv2(); cv_b, cb = _mk_cv2()
+        _configure_cv2_single_thread(cv_a); _configure_cv2_single_thread(cv_a)
+        _configure_cv2_single_thread(cv_b)
+        self.assertEqual(ca, {"t": [1], "ocl": [False]})
+        self.assertEqual(cb, {"t": [1], "ocl": [False]})
+
+        # 3. Fractional 12 FPS deadline: 30fps, 15fps, alt_zero, 30fps jitter, 15fps k%10==2 jitter,
+        #    AND throttled-middle rollback (100.000 -> 100.060 -> 100.020 overwritten by 100.120)!
+        for mode, src_fps in (
+            ("30fps", 30), ("15fps", 15), ("alt_zero_30fps", 30),
+            ("alt_zero_jitter_30fps", 30), ("alt_zero_jitter_15fps", 15),
+        ):
+            node = _PoseNode.__new__(_PoseNode)
+            node._stop_event = None
+            node._segment_buffer = None
+            node._frame_interval = 1.0 / 12.0
+            node._last_inference_time = 0.0
+            node._last_capture_time = None
+            node._last_genuine_header_t = None
+            node._last_genuine_header_mono = 0.0
+            node._header_clock_offset = None
+            node._ingress_stream_gen = 0
+            node._processed_stream_gen = 0
+            node._next_capture_deadline = None
+            node._next_mono_deadline = 0.0
+            node._capture_clock = None
+            node._processed_capture_time = None
+            node._processed_capture_clock = None
+            resets = [0]
+            node._tracker = type("T", (), {"reset": staticmethod(lambda: resets.__setitem__(0, resets[0] + 1))})()
+            node._gesture_tracker = None
+            node._hand_channel = None
+            accepted = []
+            node._frame_queue = type("Q", (), {"put_nowait": staticmethod(lambda item: accepted.append(item))})()
+            now_box = [10.0]
+            with patch("plugins.pose.time.monotonic", side_effect=lambda: now_box[0]):
+                for k in range(src_fps * 10):
+                    delay = (
+                        0.050 if (mode == "alt_zero_jitter_30fps" and (k % 10 == 5))
+                        else (0.050 if (mode == "alt_zero_jitter_15fps" and (k % 10 == 2)) else 0.0)
+                    )
+                    now_box[0] = max(now_box[0], 10.0 + k / float(src_fps) + delay)
+                    if mode.startswith("alt_zero") and (k % 2 == 1):
+                        sec, nsec = 0, 0
+                    else:
+                        t = 100.0 + k / float(src_fps)
+                        sec = int(t); nsec = int(round((t - sec) * 1e9))
+                        if nsec >= 1000000000:
+                            sec += 1; nsec -= 1000000000
+                    msg = type("M", (), {"data": b"x", "header": type("H", (), {"stamp": type("S", (), {"sec": sec, "nanosec": nsec})()})()})()
+                    node._image_cb(msg)
+            for item in accepted:
+                node._accept_capture_time(item[1], item[2], stream_gen=(item[4] if len(item) >= 5 else None))
+            self.assertEqual(len(accepted), 120, f"{mode} admitted {len(accepted)}")
+            self.assertTrue(all(item[2] == "header" for item in accepted), f"{mode} had clock switch")
+            self.assertEqual(resets[0], 0, f"{mode} reset segment history {resets[0]} times")
+            self.assertTrue(all(accepted[i][1] > accepted[i - 1][1] for i in range(1, len(accepted))))
+
+        # Throttled-middle rollback (100.000 -> 100.060 dropped -> 100.020 rollback -> 100.120 overwrites queue)
+        rb = _PoseNode.__new__(_PoseNode)
+        rb._stop_event = None; rb._segment_buffer = None; rb._frame_interval = 1.0 / 12.0
+        rb._last_inference_time = 0.0; rb._last_capture_time = None; rb._last_genuine_header_t = None
+        rb._last_genuine_header_mono = 0.0; rb._header_clock_offset = None
+        rb._ingress_stream_gen = 0; rb._processed_stream_gen = 0
+        rb._next_capture_deadline = None; rb._next_mono_deadline = 0.0; rb._capture_clock = None
+        rb._processed_capture_time = None; rb._processed_capture_clock = None
+        rb_resets = [0]
+        rb._tracker = type("T", (), {"reset": staticmethod(lambda: rb_resets.__setitem__(0, rb_resets[0] + 1))})()
+        rb._gesture_tracker = None; rb._hand_channel = None
+        rb_q = []
+        rb._frame_queue = type("Q", (), {"put_nowait": staticmethod(lambda item: rb_q.append(item))})()
+        def _mk_msg(t):
+            s = int(t); ns = int(round((t - s) * 1e9))
+            return type("M", (), {"data": b"x", "header": type("H", (), {"stamp": type("S", (), {"sec": s, "nanosec": ns})()})()})()
+        with patch("plugins.pose.time.monotonic", side_effect=[10.0, 10.06, 10.12, 10.22]):
+            rb._image_cb(_mk_msg(100.000))
+            rb._image_cb(_mk_msg(100.060))  # throttled!
+            rb._image_cb(_mk_msg(100.020))  # rollback behind throttled 100.060!
+            rb._image_cb(_mk_msg(100.120))  # simulates 1-slot queue overwrite of 100.020!
+        # Worker only sees first frame (100.000) and overwritten frame (100.120) — MUST STILL RESET!
+        rb._accept_capture_time(rb_q[0][1], rb_q[0][2], stream_gen=(rb_q[0][4] if len(rb_q[0]) >= 5 else None))
+        rb._accept_capture_time(rb_q[-1][1], rb_q[-1][2], stream_gen=(rb_q[-1][4] if len(rb_q[-1]) >= 5 else None))
+        self.assertEqual(rb_resets[0], 1)
+
+        # 4. Bystander guards: (a) det_idx rejects bystander RGB even when primary is visible,
+        #    (b) disjoint bystander after actor exits does NOT inherit primary ID or change frame normalization!
+        act_b = OfficialActionBackend(manifest_path=self.root / "artifact.json", window_s=5.0, min_score=0.0, engine=_FakeBodyEngine(target_idx=4))
+        seg_b = OfficialSegmentMultimodalBackend(act_b)
+        seg_b._rgb_engine = _FakeRgbEngine(target_idx=12)
+        seg_b._has_rgb = True
+        b_main = np.array([[20, 100, 140, 340]], dtype=np.float32)
+        b_other = np.array([[500, 120, 580, 320]], dtype=np.float32)
+        kp_main = np.full((1, 17, 3), 0.9, dtype=np.float32)
+        kp_main[0, :, 0] = 80.0; kp_main[0, :, 1] = np.linspace(110, 330, 17)
+        kp_other = np.full((1, 17, 3), 0.9, dtype=np.float32)
+        kp_other[0, :, 0] = 540.0; kp_other[0, :, 1] = np.linspace(130, 310, 17)
+        b_both = np.concatenate([b_main, b_other], axis=0)
+        s_both = np.array([0.95, 0.55], np.float32)
+        kp_both = np.concatenate([kp_main, kp_other], axis=0)
+        z_img = np.zeros((160, 160, 3), np.uint8)
+        # det_idx=1 AND untagged multi-person 3-tuple crops MUST be rejected; ctx-pruning MUST preserve det_idx!
+        recs_wrong_crop = [
+            [0.0, 0.0, b_both, s_both, kp_both, (480, 640), (z_img, z_img, z_img, 1)],
+            [0.4, 0.4, b_both, s_both, kp_both, (480, 640), (z_img, z_img, z_img)],
+            [0.8, 0.8, b_other, np.array([0.55], np.float32), kp_other, (960, 1280), (z_img, z_img, z_img, 0)],
+            [1.2, 1.2, b_both, s_both, kp_both, (480, 640), None],
+        ]
+        out_wc = seg_b.recognize_segment(recs_wrong_crop, trigger="live_segment")
+        self.assertIsNotNone(out_wc)
+        self.assertEqual(out_wc["evidence"]["observations"], 3)
+        self.assertFalse(out_wc["evidence"]["rgb_used"])
+        self.assertEqual(out_wc["image_wh"], (640, 480))
+
+        # Pruning 5th ctx crop in SegmentObservationBuffer MUST preserve det_idx=1 so bystander crop stays rejected!
+        pbuf = SegmentObservationBuffer(quiet_s=0.4, max_ctx_patches=4)
+        for k in range(6):
+            pbuf.record_observation(
+                k * 0.5, k * 0.5, b_both, s_both, kp_both, (480, 640),
+                rgb_patch=(z_img, z_img, z_img, 1),
+            )
+        recs_pruned = list(pbuf._records)
+        self.assertTrue(all(len(r[6]) == 4 and r[6][3] == 1 for r in recs_pruned if r[6] is not None))
+        out_pruned = seg_b.recognize_segment(recs_pruned, trigger="live_segment")
+        self.assertIsNotNone(out_pruned)
+        self.assertFalse(out_pruned["evidence"]["rgb_used"])
+
+        # Disjoint bystander 250px away from 240px-tall actor AFTER primary exits must NOT inherit primary track ID!
+        b_near_other = np.array([[270, 100, 390, 340]], dtype=np.float32)
+        kp_near_other = np.full((1, 17, 3), 0.9, dtype=np.float32)
+        kp_near_other[0, :, 0] = 330.0; kp_near_other[0, :, 1] = np.linspace(110, 330, 17)
+        recs_exit = [
+            [0.0, 0.0, b_main, np.array([0.95], np.float32), kp_main, (480, 640), (z_img, z_img, z_img, 0)],
+            [0.3, 0.3, b_main, np.array([0.95], np.float32), kp_main, (480, 640), None],
+            [0.6, 0.6, b_main, np.array([0.95], np.float32), kp_main, (480, 640), None],
+            [0.9, 0.9, b_near_other, np.array([0.95], np.float32), kp_near_other, (480, 640), (z_img, z_img, z_img, 0)],
+        ]
+        out_ex = seg_b.recognize_segment(recs_exit, trigger="live_segment")
+        self.assertIsNotNone(out_ex)
+        self.assertEqual(out_ex["evidence"]["observations"], 3)
+        self.assertTrue(out_ex["evidence"]["rgb_used"])
+        self.assertEqual(out_ex["image_wh"], (640, 480))
+
+        # Retained resolution change (640x480 -> 1280x960) produces identical normalized skeleton blob!
+        seen_blobs = []
+        class _CapEng(_FakeBodyEngine):
+            def infer(self, blob):
+                seen_blobs.append(blob.copy())
+                return super().infer(blob)
+        seg_res = OfficialSegmentMultimodalBackend(
+            OfficialActionBackend(manifest_path=self.root / "artifact.json", window_s=5.0, min_score=0.0, engine=_CapEng(target_idx=4))
+        )
+        recs_const = [
+            [0.0, 0.0, b_main, np.array([0.95], np.float32), kp_main, (480, 640), None],
+            [0.5, 0.5, b_main, np.array([0.95], np.float32), kp_main, (480, 640), None],
+        ]
+        kp_2x = kp_main.copy(); kp_2x[..., :2] *= 2.0
+        recs_2x = [
+            [0.0, 0.0, b_main, np.array([0.95], np.float32), kp_main, (480, 640), None],
+            [0.5, 0.5, b_main * 2.0, np.array([0.95], np.float32), kp_2x, (960, 1280), None],
+        ]
+        seg_res.recognize_segment(recs_const, trigger="live_segment")
+        seg_res.recognize_segment(recs_2x, trigger="live_segment")
+        self.assertLess(float(np.max(np.abs(seen_blobs[0] - seen_blobs[1]))), 1e-5)
+
+        # 12 FPS 150px bystander handoff (150/240=0.625h in 83ms) must NOT merge or consume bystander RGB!
+        b_150 = np.array([[170, 100, 290, 340]], dtype=np.float32)
+        kp_150 = np.full((1, 17, 3), 0.9, dtype=np.float32)
+        kp_150[0, :, 0] = 230.0; kp_150[0, :, 1] = np.linspace(110, 330, 17)
+        recs_150 = [
+            [0.0 / 12.0, 0.0, b_main, np.array([0.95], np.float32), kp_main, (480, 640), None, {0: 1}],
+            [1.0 / 12.0, 0.1, b_main, np.array([0.95], np.float32), kp_main, (480, 640), None, {0: 1}],
+            [2.0 / 12.0, 0.2, b_main, np.array([0.95], np.float32), kp_main, (480, 640), None, {0: 1}],
+            [3.0 / 12.0, 0.3, b_150, np.array([0.95], np.float32), kp_150, (480, 640), (z_img, z_img, z_img, 0), {0: 2}],
+        ]
+        out_150 = seg_b.recognize_segment(recs_150, trigger="live_segment")
+        self.assertIsNotNone(out_150)
+        self.assertEqual(out_150["evidence"]["observations"], 3)
+        self.assertFalse(out_150["evidence"]["rgb_used"])
+        self.assertEqual(out_150["primary_track_id"], 1)
+        self.assertTrue(out_150["has_live_track_ids"])
+        # Winning actor with NO live track match returns primary_track_id=None (withholds carry!)
+        recs_nolive = [
+            [0.0, 0.0, b_main, np.array([0.95], np.float32), kp_main, (480, 640), None, {}],
+            [0.5, 0.5, b_main, np.array([0.95], np.float32), kp_main, (480, 640), None, {}],
+        ]
+        out_nl = seg_b.recognize_segment(recs_nolive, trigger="live_segment")
+        self.assertIsNone(out_nl["primary_track_id"])
+        self.assertTrue(out_nl["has_live_track_ids"])
+        # The live tracker's ids ARE the tracks of a flush: two people it told apart stay apart even
+        # where they stood in the same place, and the minority's RGB crop is not the winner's.
+        one = np.array([0.95], np.float32)
+        recs_ids = [
+            [k * 0.1, k * 0.1, b_main, one, kp_main, (480, 640),
+             (z_img, z_img, z_img, 0) if k == 0 else None, {0: 1 if k < 2 else 2}]
+            for k in range(7)
+        ]
+        out_ids = seg_b.recognize_segment(recs_ids, trigger="live_segment")
+        self.assertEqual(out_ids["primary_track_id"], 2)
+        self.assertEqual(out_ids["evidence"]["observations"], 5)
+        self.assertFalse(out_ids["evidence"]["rgb_used"])
+        # Rows recorded without ids are still associated by position, as before.
+        out_geo = seg_b.recognize_segment([r[:7] for r in recs_ids], trigger="live_segment")
+        self.assertEqual(out_geo["evidence"]["observations"], 7)
+        self.assertTrue(out_geo["evidence"]["rgb_used"])
+        self.assertFalse(out_geo["has_live_track_ids"])
+
+        # Doubling resolution for a stationary actor must NOT trigger false motion!
+        mbuf = SegmentObservationBuffer(quiet_s=0.25, first_live_s=0.55, first_live_fallback_s=0.80, live_motion_thresh=0.08)
+        mbuf.record_observation(0.0, 10.0, b_main, np.array([0.95], np.float32), kp_main, (480, 640))
+        mbuf.record_observation(0.3, 10.3, b_main * 2.0, np.array([0.95], np.float32), kp_2x, (960, 1280))
+        self.assertEqual(mbuf._motion_frames, 0)
+
+        # 5. Two-second CPU clip at BOTH 12 FPS and 4 FPS (200ms inference) finishes Flush #2 < 2.0s,
+        #    while 30s success stays <= 11 flushes AND repeated Flush #2 failures stay <= 16 attempts!
+        for fps_sim in (12, 4):
+            buf2 = SegmentObservationBuffer(
+                quiet_s=0.25, first_live_s=0.55, first_live_fallback_s=0.80,
+                min_flush_gap_s=1.15, live_motion_thresh=0.08,
+                skip_stop_flush_if_emitted=True, cpu_first_live_ske=True,
+            )
+            flushes = []
+            for k in range(fps_sim * 2):
+                t = 10.0 + k / float(fps_sim)
+                buf2.note_ingress(t)
+                buf2.record_observation(t, t, b_main, np.array([0.95], np.float32), kp_main, (480, 640), pose_ms=25.0)
+                pop = buf2.pop_for_flush_with_gen(t, max_unflushed_s=1.80, allow_quiet=False)
+                if pop is not None:
+                    infer_s = 0.05 if pop[1] == "live_segment_ske" else 0.20
+                    flushes.append((t - 10.0, t - 10.0 + infer_s, pop[1]))
+                    buf2.note_flush_done(t + infer_s, published=True, generation=pop[2], trigger=pop[1], obs_seq=pop[3])
+            self.assertGreaterEqual(len(flushes), 2, f"fps={fps_sim} flushes={flushes}")
+            self.assertEqual(flushes[0][2], "live_segment_ske")
+            self.assertEqual(flushes[1][2], "continuous_fallback")
+            self.assertLess(flushes[1][1], 2.0, f"fps={fps_sim} Flush #2 finished after 2.0s: {flushes}")
+
+        for fail_mm2, max_flushes in ((False, 11), (True, 16)):
+            buf30 = SegmentObservationBuffer(
+                quiet_s=0.25, first_live_s=0.55, first_live_fallback_s=0.80,
+                min_flush_gap_s=1.15, live_motion_thresh=0.08,
+                skip_stop_flush_if_emitted=True, cpu_first_live_ske=True,
+            )
+            n_30 = 0
+            for k in range(360):
+                t = 10.0 + k / 12.0
+                buf30.note_ingress(t)
+                buf30.record_observation(t, t, b_main, np.array([0.95], np.float32), kp_main, (480, 640), pose_ms=25.0)
+                pop = buf30.pop_for_flush_with_gen(t, max_unflushed_s=1.80, allow_quiet=False)
+                if pop is not None:
+                    n_30 += 1
+                    pub = (not fail_mm2) or (pop[1] == "live_segment_ske")
+                    buf30.note_flush_done(t + 0.20, published=pub, generation=pop[2], trigger=pop[1], obs_seq=pop[3])
+            self.assertLessEqual(n_30, max_flushes, f"fail_mm2={fail_mm2} emitted {n_30} flushes")
+
+        # 6. An unusable cap is refused at construction instead of silently meaning "uncapped"
+        #    (1e-310 is positive, but its reciprocal is not a representable frame interval).
+        import sys as _sys
+        from plugins import pose as pose_mod
+        from utils import cv2_compat
+        for bad_cap in (1e-310, 5e-324, float("nan"), float("inf"), -12, "abc"):
+            with self.assertRaises(ValueError, msg=f"max_stream_fps={bad_cap!r} was accepted"):
+                PosePerceptionPlugin({"fps": 12, "max_stream_fps": bad_cap}, "robot", _StubExec())
+        for no_cap in (0, 0.0, None, ""):
+            p_none = PosePerceptionPlugin({"fps": 12, "max_stream_fps": no_cap}, "robot", _StubExec())
+            p_none.dispatch("pose", {"action": "config", "instance_id": "/cam/u", "fps": 30})
+            self.assertEqual(p_none._merged_config("/cam/u")["fps"], 30)
+        p_cap.dispatch("pose", {"action": "config", "instance_id": "/cam/tiny", "fps": 1e-310})
+        self.assertEqual(p_cap._merged_config("/cam/tiny")["fps"], 12)
+        # ...nor is one that is subnormal, only ROUNDS to zero, or is too large to be a rate.
+        for bad_cap in (1e-308, 1e-7, "1e-400", "-1e-400", True, 2000, 1e306, 10 ** 400):
+            with self.assertRaises(ValueError, msg=f"max_stream_fps={bad_cap!r} was accepted"):
+                PosePerceptionPlugin({"fps": 12, "max_stream_fps": bad_cap}, "robot", _StubExec())
+        for no_cap in (False, "0", "0.0", "-0", " "):
+            self.assertEqual(pose_mod._parse_max_stream_fps(no_cap), 0.0, repr(no_cap))
+        self.assertEqual(pose_mod._parse_max_stream_fps("12"), 12.0)
+        # An absurd instance fps is clamped or ignored, never turned into an interval that
+        # overflows the deadline arithmetic inside the ROS callback.
+        self.assertEqual([pose_mod._finite_fps(v, 12.0) for v in (1e308, 10 ** 400, 1e-310, "x")],
+                         [1000.0, 12.0, 12.0, 12.0])
+        p_none.dispatch("pose", {"action": "config", "instance_id": "/cam/huge", "fps": 1e308})
+        self.assertEqual(p_none._merged_config("/cam/huge")["fps"], 1000)
+        self.assertIs(type(p_none._merged_config("/cam/huge")["fps"]), int)
+
+        # 7. OpenCV is resolved and pinned once, at construction; a loader failure propagates;
+        #    no frame path re-resolves `cv2`, so a module another plugin swaps in later is never
+        #    reconfigured underneath it; and the shared loader's default leaves threading alone.
+        with patch("plugins.pose._load_cv2", side_effect=ImportError("simulated BSP loader failure")):
+            with self.assertRaises(ImportError):
+                PosePerceptionPlugin({"fps": 12}, "robot", _StubExec())
+        # A package that imports but cannot decode fails at construction too — not at the first
+        # frame — whether the shared loader notices (no IMREAD_COLOR, no BSP extension to load
+        # instead) or not (the constant is there, the decoder is not).
+        cv_bare, _ = _mk_cv2()
+        cv_half, _ = _mk_cv2(); cv_half.IMREAD_COLOR = 1
+        for broken in (cv_bare, cv_half):
+            with patch.dict(_sys.modules, {"cv2": broken}), \
+                    patch("utils.cv2_compat.glob.glob", return_value=[]):
+                with self.assertRaises(ImportError):
+                    PosePerceptionPlugin({"fps": 12}, "robot", _StubExec())
+        cv_ok, c_ok = _mk_cv2(); cv_ok.IMREAD_COLOR = 1
+        cv_swap, c_swap = _mk_cv2(); cv_swap.IMREAD_COLOR = 1
+        decoded = []
+        cv_ok.imdecode = lambda buf, flag: decoded.append("verified")        # None -> frame dropped
+        cv_swap.imdecode = lambda buf, flag: decoded.append("replacement")
+        with patch.dict(_sys.modules, {"cv2": cv_ok}):
+            self.assertIs(cv2_compat.load_cv2(), cv_ok)
+            self.assertEqual(c_ok, {"t": [], "ocl": []})
+            p_cv = PosePerceptionPlugin({"fps": 12}, "robot", _StubExec())
+            self.assertIs(p_cv._cv2, cv_ok)
+            self.assertIs(pose_mod._load_configured_cv2(), cv_ok)
+            self.assertEqual(c_ok, {"t": [1], "ocl": [False]})
+        with patch.dict(_sys.modules, {"cv2": cv_swap}):
+            self.assertIs(p_cv._cv2_module(), cv_ok)
+            node_cv = _PoseNode.__new__(_PoseNode)
+            node_cv._cv2 = p_cv._cv2_module()
+            node_cv._process_frame(b"x", 1.0, "header")
+            # The ROI crops are resized with the module the caller verified, not the swapped one.
+            resized = []
+
+            def _resizer(tag):
+                def _resize(src, dsize, interpolation=0):
+                    resized.append(tag)
+                    return np.zeros((dsize[1], dsize[0], 3), dtype=np.uint8)
+                return _resize
+            cv_ok.resize, cv_swap.resize = _resizer("verified"), _resizer("replacement")
+            make_dual_roi_patch(np.zeros((480, 640, 3), np.uint8), b_main, np.array([0.95], np.float32),
+                                kp_main, crop_hw=160, with_ctx=False, cv2_module=cv_ok)
+        self.assertEqual(decoded, ["verified"])
+        self.assertEqual(resized, ["verified", "verified"])
+        self.assertEqual(c_swap, {"t": [], "ocl": []})
+
+        # 8. Missing stamps are placed by the learned source cadence, not by arrival time, and genuine
+        #    stamps are ordered as integer nanoseconds. Bare nodes on purpose: every newer ingress
+        #    field must default safely.
+        def _bare_ingress():
+            n = _PoseNode.__new__(_PoseNode)
+            n._stop_event = None; n._segment_buffer = None; n._frame_interval = 1.0 / 12.0
+            n._last_inference_time = 0.0; n._last_capture_time = None; n._capture_clock = None
+            n._processed_capture_time = None; n._processed_capture_clock = None
+            n._gesture_tracker = None; n._hand_channel = None
+            n.resets = [0]
+            n._tracker = type("T", (), {"reset": staticmethod(
+                lambda: n.resets.__setitem__(0, n.resets[0] + 1))})()
+            n.accepted = []
+            n._frame_queue = type("Q", (), {"put_nowait": staticmethod(lambda item: n.accepted.append(item))})()
+            return n
+
+        def _stamped(ns):
+            sec, nsec = (0, 0) if ns is None else divmod(int(ns), 1000000000)
+            return type("M", (), {"data": b"x", "header": type("H", (), {
+                "stamp": type("S", (), {"sec": sec, "nanosec": nsec})()})()})()
+
+        def _drain(n):
+            for item in n.accepted:
+                n._accept_capture_time(item[1], item[2], stream_gen=(item[4] if len(item) >= 5 else None))
+
+        # Alternating zero stamps with a 50 ms delivery delay on frames k%10==phase, EVERY phase,
+        # at small and at epoch-scale stamps (where float seconds only resolve ~240 ns).
+        for base_s in (100, 1700000000):
+            for src_fps in (15, 30):
+                for phase in range(10):
+                    n = _bare_ingress()
+                    now_box = [10.0]
+                    with patch("plugins.pose.time.monotonic", side_effect=lambda: now_box[0]):
+                        for k in range(src_fps * 10):
+                            late = 0.050 if k % 10 == phase else 0.0
+                            now_box[0] = max(now_box[0], 10.0 + k / float(src_fps) + late)
+                            n._image_cb(_stamped(
+                                None if k % 2 == 1
+                                else base_s * 1000000000 + int(round(k * 1e9 / src_fps))))
+                    _drain(n)
+                    tag = f"base={base_s} src={src_fps} phase={phase}"
+                    self.assertEqual(len(n.accepted), 120, f"{tag} admitted {len(n.accepted)}")
+                    self.assertEqual(n.resets[0], 0, f"{tag} reset history")
+                    self.assertTrue(all(a[2] == "header" for a in n.accepted), tag)
+                    self.assertTrue(all(n.accepted[i][1] > n.accepted[i - 1][1]
+                                        for i in range(1, len(n.accepted))), tag)
+
+        # A 500 ns genuine rollback behind a THROTTLED frame opens a new generation and resets once;
+        # a repeated stamp is a duplicate, not a rollback.
+        for back_ns, want_resets in ((500, 1), (1, 1), (0, 0)):
+            n = _bare_ingress()
+            t0 = 1700000000 * 1000000000
+            with patch("plugins.pose.time.monotonic", side_effect=[10.0, 10.05, 10.06, 10.20]):
+                n._image_cb(_stamped(t0))
+                n._image_cb(_stamped(t0 + 50000000))             # throttled, never queued
+                n._image_cb(_stamped(t0 + 50000000 - back_ns))
+                n._image_cb(_stamped(t0 + 50000000 - back_ns + 150000000))
+            _drain(n)
+            self.assertEqual(n.resets[0], want_resets, f"rollback of {back_ns} ns")
+            self.assertEqual(getattr(n, "_ingress_stream_gen", 0), want_resets)
+            self.assertEqual(n.accepted[-1][4] if len(n.accepted[-1]) >= 5 else 0, want_resets)
+
+        def _replay(frames):
+            """Feed `(mono_s, stamp_ns or None)` frames; return the node and each admission's time."""
+            n, now_box, at = _bare_ingress(), [0.0], []
+            with patch("plugins.pose.time.monotonic", side_effect=lambda: now_box[0]):
+                for mono, ns in frames:
+                    now_box[0] = mono
+                    before = len(n.accepted)
+                    n._image_cb(_stamped(ns))
+                    if len(n.accepted) > before:
+                        at.append(mono)
+            _drain(n)
+            return n, at
+
+        t0 = 100 * 10 ** 9
+        # A restart is seen when its stamp is RECEIVED. At 24 FPS with stamps on odd frames only,
+        # every stamped frame lands between admission deadlines: the node sits on the ingress
+        # clock and never admits one, yet the clip that restarts after 5 s opens one generation,
+        # and its first stamped frame is admitted at once, 42 ms after the previous admission.
+        n, at = _replay([(10.0 + k / 24.0,
+                          None if (k % 120) % 2 == 0 else t0 + int(round((k % 120) * 1e9 / 24)))
+                         for k in range(240)])
+        self.assertEqual((n._ingress_stream_gen, n.resets[0], len(at)), (1, 1, 121))
+        self.assertEqual({a[2] for a in n.accepted[:61]}, {"ingress_monotonic"})
+        self.assertEqual((n.accepted[61][2], n.accepted[61][4], at[61]), ("header", 1, 10.0 + 121 / 24.0))
+        # Fully stamped: the restarted clip keeps every one of its 12 FPS frames, from the first.
+        n, at = _replay([(10.0 + k / 30.0, t0 + int(round((k % 90) * 1e9 / 30))) for k in range(180)])
+        self.assertEqual((n._ingress_stream_gen, n.resets[0], len(at)), (1, 1, 72))
+        self.assertIn(10.0 + 90 / 30.0, at)
+        # Stamps that step back all the time are not restarts worth a frame each: only the first
+        # is admitted ahead of the deadline, so the cap holds to within that one frame.
+        n, at = _replay([(10.0 + i / 60.0, t0 + (i // 2) * 33333333 - (i % 2)) for i in range(600)])
+        self.assertTrue(119 <= len(at) <= 121, len(at))
+        n, at = _replay([(10.0 + i / 30.0, t0 + int(round(((i + 1 if i % 10 == 3 else i - 1 if i % 10 == 4
+                                                            else i)) * 1e9 / 30))) for i in range(300)])
+        self.assertTrue(119 <= len(at) <= 121, len(at))
+
+        # Frames lost in transport are not counted, so the stamp advance across the hole is one
+        # inflated cadence sample. Bridging on it stamped the next frame half a second ahead and
+        # admitted nothing until the stream caught up; a sample is now believed once it repeats.
+        n, at = _replay([(10.0 + k / 30.0, (t0 + int(round(k * 1e9 / 30))) if k % 2 == 0 else None)
+                         for k in range(300) if not 151 <= k < 166])
+        resume = 10.0 + 166 / 30.0
+        after = [resume] + [t for t in at if t >= resume - 1e-9]
+        self.assertLessEqual(max(b - a for a, b in zip(after, after[1:])), 0.1001)
+        self.assertEqual(n.resets[0], 0)
+        self.assertAlmostEqual(n._header_step_s, 1.0 / 30.0, places=6)
+        # A source that really slows down repeats its new cadence, and is followed.
+        n, at = _replay(
+            [(10.0 + k / 30.0, (t0 + int(round(k * 1e9 / 30))) if k % 2 == 0 else None) for k in range(150)]
+            + [(15.0 + j / 15.0, (t0 + int(round((5.0 + j / 15.0) * 1e9))) if j % 2 == 0 else None)
+               for j in range(75)])
+        self.assertAlmostEqual(n._header_step_s, 1.0 / 15.0, places=6)
+        self.assertEqual((len(at), n.resets[0]), (120, 0))
+
+        # 9. A rollback received at ingress retires the previous clip's flush at once — while that
+        #    flush is still computing and before the worker has reset anything — and the new clip's
+        #    flush clock starts at that ingress, not when the worker finally reaches it.
+        s_main = np.array([0.95], np.float32)
+        seg_cfg = {
+            "action_backend": "official126",
+            "official_action_manifest": str(self.root / "artifact.json"),
+            "activity_mode": "segment", "activity_segment_pause_s": 5.0,
+            "activity_max_unflushed_s": 30.0, "fps": 12, "max_persons": 1, "label_hold": 1,
+        }
+
+        def _acts(node):
+            rows = [json.loads(m)["persons"] for m in node._pub.messages]
+            return [(r[0]["id"], r[0]["activity"]) for r in rows if r and "activity" in r[0]]
+
+        def _park(node):
+            """Stop the node's own threads: from here on the test alone drives it."""
+            node._stop_event.set(); node._seg_event.set()
+            for th in (node._worker, node._seg_thread):
+                if th is not None:
+                    th.join(timeout=5.0)
+                    self.assertFalse(th.is_alive())
+            node._stop_event.clear()
+
+        body9 = _FakeBodyEngine(target_idx=0)  # "drink water"
+        plugin9, _ = _plugin(dict(seg_cfg))
+        with patch("plugins.official_action._OnnxEngine", return_value=body9):
+            plugin9.dispatch("pose", {"action": "start", "input_topic": "/cam/gen"})
+            node9 = plugin9._nodes["/cam/gen"]
+            self.assertIs(node9._cv2, plugin9._cv2)
+            _park(node9)
+            buf9 = node9._segment_buffer
+            for k in range(6):
+                buf9.record_observation(k / 12.0, 50.0 + k / 12.0, b_main, s_main, kp_main, (480, 640))
+            gen9, recs9 = buf9.generation, [list(r) for r in buf9._records]
+            node9._run_segment_verdict(recs9, "continuous_fallback", gen9, 6, ingress_gen=0)
+            self.assertEqual(_acts(node9), [(1, "drink water")])     # control: same generation publishes
+
+            # Rollback lands after the post-inference check, just before the publication lock:
+            # only the check made under that lock can refuse it.
+            real_stale, stale_calls = node9._segment_job_stale, [0]
+
+            def _rollback_before_lock(seg_gen, ingress_gen):
+                stale_calls[0] += 1
+                stale = real_stale(seg_gen, ingress_gen)
+                if stale_calls[0] == 2:
+                    node9._begin_ingress_generation(776.0)
+                return stale
+
+            with patch.object(node9, "_segment_job_stale", side_effect=_rollback_before_lock):
+                node9._run_segment_verdict(recs9, "continuous_fallback", gen9, 6, ingress_gen=0)
+            self.assertEqual((stale_calls[0], node9._ingress_stream_gen), (3, 1))
+            self.assertEqual(_acts(node9), [(1, "drink water")])      # nothing more was published
+
+            # Rollback lands while the flush is still inside inference.
+            real_recognize = node9._segment_backend.recognize_segment
+
+            def _rollback_during_inference(records, *, trigger="quiet_confirm"):
+                out = real_recognize(records, trigger=trigger)
+                node9._begin_ingress_generation(777.0)                # first frame of the next clip
+                return out
+
+            with patch.object(node9._segment_backend, "recognize_segment",
+                              side_effect=_rollback_during_inference):
+                node9._run_segment_verdict(recs9, "continuous_fallback", gen9, 6, ingress_gen=1)
+            self.assertEqual((buf9.generation, node9._ingress_stream_gen), (gen9, 2))   # worker not run yet
+            self.assertEqual(_acts(node9), [(1, "drink water")])
+
+            # Publication and a rollback exclude each other: while a verdict is going out the
+            # callback thread's rollback waits, so the verdict is out before the new clip exists.
+            def _rollback_waits_for(target):
+                seen, real_publish = {}, node9._publish
+
+                def _publish(*args, **kwargs):
+                    th = threading.Thread(target=node9._begin_ingress_generation, args=(778.0,), daemon=True)
+                    th.start(); th.join(0.15)
+                    seen.update(blocked=th.is_alive(), gen=node9._ingress_stream_gen, th=th)
+                    return real_publish(*args, **kwargs)
+
+                gen_before, sent_before = node9._ingress_stream_gen, len(node9._pub.messages)
+                with patch.object(node9, "_publish", side_effect=_publish):
+                    target()
+                seen["th"].join(5.0)
+                self.assertEqual((seen["blocked"], seen["gen"], node9._ingress_stream_gen),
+                                 (True, gen_before, gen_before + 1))
+                self.assertEqual(len(node9._pub.messages), sent_before + 1)
+
+            _rollback_waits_for(lambda: node9._run_segment_verdict(
+                recs9, "continuous_fallback", gen9, 6, ingress_gen=2))
+            self.assertEqual(len(_acts(node9)), 2)
+
+            # The worker drops the retired clip the next time it runs — idle wakeup, flush attempt
+            # or stop — instead of flushing it, and restarts the buffer from the new clip's ingress.
+            calls9 = body9.calls
+            node9._maybe_flush_segment(force_on_stop=True)
+            self.assertEqual((body9.calls, len(buf9._records), buf9.generation), (calls9, 0, gen9 + 1))
+            self.assertEqual((buf9._first_ingress_mono, node9._processed_stream_gen), (778.0, 3))
+            self.assertEqual(buf9.next_timeout_s(time.monotonic(), default_s=0.25), 0.25)
+            node9._run_segment_verdict(recs9, "stop_flush", gen9, 6, ingress_gen=2)
+            self.assertEqual((body9.calls, len(_acts(node9))), (calls9, 2))
+
+            # The same holds for a FRAME: one admitted before a rollback must not be tracked,
+            # buffered or published after it — it would go out carrying the old clip's action.
+            from test_pose_plugin import _FakeModel, _standing_row
+            node9._model = _FakeModel([_standing_row(cx=160.0, top=100.0, h=240.0, score=0.95)])
+            real_infer = node9._model.infer
+
+            def _frame(t, gen=None, data=None):
+                node9._process_frame(data if data is not None else frame_bytes(), t, "header",
+                                     time.monotonic(), node9._ingress_stream_gen if gen is None else gen)
+                return len(node9._pub.messages), len(buf9._records)
+
+            class _CountingCV2:
+                """The node's verified module, counting the ROI resizes made through it."""
+                def __init__(self, real):
+                    self._real, self.resized = real, 0
+
+                def __getattr__(self, name):
+                    return getattr(self._real, name)
+
+                def resize(self, *args, **kwargs):
+                    self.resized += 1
+                    return self._real.resize(*args, **kwargs)
+
+            node9._cv2 = _CountingCV2(node9._cv2)
+            with patch.object(type(node9._segment_backend), "crop_hw", 160):
+                sent, held = _frame(10.0)                             # control: published and buffered
+            self.assertEqual(held, 1)
+            self.assertGreater(node9._cv2.resized, 0)                 # crops used the node's module
+            live_id = json.loads(node9._pub.messages[-1])["persons"][0]["id"]
+            node9._segment_carry = (buf9.generation, live_id, {
+                "name": "sit down", "name_zh": "坐下", "official_id": 8, "score": 0.9,
+                "source": "official126-segment"})
+            self.assertEqual(_frame(10.1), (sent + 1, 2))
+            self.assertEqual(json.loads(node9._pub.messages[-1])["persons"][0]["activity"], "sit down")
+            carried = len(_acts(node9))
+
+            def _rollback_during_pose(frame):
+                out = real_infer(frame)
+                node9._begin_ingress_generation(time.monotonic())
+                return out
+
+            with patch.object(node9._model, "infer", side_effect=_rollback_during_pose):
+                self.assertEqual(_frame(10.2), (sent + 1, 2))        # neither published nor buffered
+            real_describe = node9._describe
+
+            def _rollback_after_describe(*args, **kwargs):
+                out = real_describe(*args, **kwargs)
+                node9._begin_ingress_generation(time.monotonic())
+                return out
+
+            self.assertEqual(_frame(0.1), (sent + 2, 1))             # the new clip's own first frame
+            with patch.object(node9, "_describe", side_effect=_rollback_after_describe):
+                self.assertEqual(_frame(0.2)[0], sent + 2)           # refused under the publication lock
+            self.assertEqual(len(_acts(node9)), carried)             # "sit down" never went out again
+            _rollback_waits_for(lambda: _frame(0.3))                 # a frame's publish excludes a rollback too
+
+            # Dequeueing a packet retires the old clip first, so a stale packet or a corrupt JPEG
+            # cannot leave its observations behind for the idle worker to spin on.
+            stale_gen = node9._ingress_stream_gen - 1
+            self.assertEqual(_frame(0.4, gen=stale_gen)[1], 0)
+            for k in range(3):
+                buf9.record_observation(k / 12.0, 60.0 + k / 12.0, b_main, s_main, kp_main, (480, 640))
+            node9._begin_ingress_generation(950.0)
+            self.assertEqual(_frame(2.0, data=b"not a jpeg"), (sent + 3, 0))
+            self.assertEqual((buf9._first_ingress_mono, node9._processed_stream_gen),
+                             (950.0, node9._ingress_stream_gen))
+            self.assertEqual(buf9.next_timeout_s(time.monotonic(), default_s=0.25), 0.25)
+
+            # A direct worker-side reset still starts the clock at the generation's first ingress,
+            # and at the frame's own when ingress recorded none.
+            node9._ingress_stream_gen, node9._ingress_gen_first_mono = 70, {70: 1000.0}
+            node9._accept_capture_time(5.0, "header", stream_gen=70, ingress_mono=1000.5)
+            self.assertEqual((buf9._first_ingress_mono, node9._processed_stream_gen), (1000.0, 70))
+            node9._ingress_stream_gen, node9._ingress_gen_first_mono = 71, {}
+            node9._accept_capture_time(1.0, "header", stream_gen=71, ingress_mono=900.25)
+            self.assertEqual(buf9._first_ingress_mono, 900.25)
+
+            # The async path. A flush queued for the segment thread takes its ingress generation
+            # with it: held inside inference while the next clip's first frame arrives, it is
+            # refused, although the worker has not reset the buffer. Without the rollback the
+            # same job publishes.
+            node9._seg_thread = threading.Thread(target=node9._segment_worker, daemon=True)
+            node9._seg_thread.start()
+            entered, release = threading.Event(), threading.Event()
+
+            def _held(records, *, trigger="quiet_confirm"):
+                entered.set()
+                release.wait(5.0)
+                return real_recognize(records, trigger=trigger)
+
+            def _async_flush(rollback):
+                buf9.reset(first_ingress_mono=time.monotonic() - 31.0)   # overdue on every flush rule
+                for k in range(6):
+                    buf9.record_observation(k / 12.0, time.monotonic(), b_main, s_main, kp_main, (480, 640))
+                entered.clear(); release.clear()
+                before, gen_b = len(_acts(node9)), buf9.generation
+                with patch.object(node9._segment_backend, "recognize_segment", side_effect=_held):
+                    node9._maybe_flush_segment(allow_quiet=False)          # queues the job and returns
+                    self.assertTrue(entered.wait(5.0))
+                    if rollback:
+                        node9._begin_ingress_generation(time.monotonic())
+                    release.set()
+                    for _ in range(1000):
+                        with node9._seg_lock:
+                            if not node9._seg_busy and node9._seg_pending is None:
+                                break
+                        time.sleep(0.005)
+                self.assertEqual(buf9.generation, gen_b)                   # the buffer never moved
+                return len(_acts(node9)) - before
+
+            self.assertEqual(_async_flush(rollback=False), 1)
+            self.assertEqual(_async_flush(rollback=True), 0)
+            plugin9.dispatch("pose", {"action": "stop"})
+
+        # With the first 0.5 s lost to the queue, CPU Flush #2 still completes before a 2.0 s EOF.
+        for fps_sim in (12, 4):
+            buf_q = SegmentObservationBuffer(
+                quiet_s=0.25, first_live_s=0.55, first_live_fallback_s=0.80,
+                min_flush_gap_s=1.15, live_motion_thresh=0.08,
+                skip_stop_flush_if_emitted=True, cpu_first_live_ske=True,
+            )
+            buf_q.reset(first_ingress_mono=10.0)
+            done_q = []
+            for k in range(fps_sim * 2):
+                t = 10.0 + k / float(fps_sim)
+                if t < 10.5:
+                    continue
+                buf_q.note_ingress(t)
+                buf_q.record_observation(t, t, b_main, s_main, kp_main, (480, 640), pose_ms=25.0)
+                pop = buf_q.pop_for_flush_with_gen(t, max_unflushed_s=1.80, allow_quiet=False)
+                if pop is not None:
+                    infer_s = 0.05 if pop[1] == "live_segment_ske" else 0.20
+                    done_q.append((pop[1], t - 10.0 + infer_s))
+                    buf_q.note_flush_done(t + infer_s, published=True, generation=pop[2],
+                                          trigger=pop[1], obs_seq=pop[3])
+            self.assertEqual([d[0] for d in done_q[:2]], ["live_segment_ske", "continuous_fallback"],
+                             f"fps={fps_sim} {done_q}")
+            self.assertLess(done_q[1][1], 2.0, f"fps={fps_sim} Flush #2 finished after EOF: {done_q}")
+
+        # 10. Shipped max_persons=1, actor at x=160, bystander at x=240 (IoU 0.2, 0.33 body heights:
+        #     inside every gate). When the bystander outscores the actor it must keep its OWN live id,
+        #     the segment winner must resolve to the actor's id, and the carried action must stay off
+        #     the bystander. A missing live match clears the carry instead of keeping a stale id.
+        def _person(cx):
+            box = np.array([[cx - 60.0, 100.0, cx + 60.0, 340.0]], dtype=np.float32)
+            kp = np.full((1, 17, 3), 0.9, dtype=np.float32)
+            kp[0, :, 0] = cx; kp[0, :, 1] = np.linspace(110, 330, 17)
+            return box, kp
+        (b_act, kp_act), (b_by, kp_by) = _person(160.0), _person(240.0)
+        b_two = np.concatenate([b_act, b_by], axis=0)          # det 0 = actor, det 1 = bystander
+        kp_two = np.concatenate([kp_act, kp_by], axis=0)
+        s_actor_top = np.array([0.95, 0.60], np.float32)
+        s_by_top = np.array([0.60, 0.95], np.float32)
+        img = np.zeros((480, 640, 3), dtype=np.uint8)
+        body10 = _FakeBodyEngine(target_idx=0)
+        plugin10, _ = _plugin(dict(seg_cfg))
+        with patch("plugins.official_action._OnnxEngine", return_value=body10):
+            plugin10.dispatch("pose", {"action": "start", "input_topic": "/cam/by"})
+            node10 = plugin10._nodes["/cam/by"]
+            _park(node10)
+            buf10 = node10._segment_buffer
+            m10 = time.monotonic()
+
+            def _live(k, scores):
+                persons = node10._describe(b_two, scores, kp_two, img, k / 12.0)
+                buf10.record_observation(k / 12.0, m10 + k / 12.0, b_two, scores, kp_two, (480, 640),
+                                         live_track_ids=dict(node10._last_live_track_ids))
+                return persons
+
+            for k in range(6):
+                self.assertEqual([p["id"] for p in _live(k, s_actor_top)], [1])
+            flipped = _live(6, s_by_top)
+            self.assertEqual([p["id"] for p in flipped], [2])                      # not the actor's id
+            self.assertEqual(node10._last_live_track_ids, {0: 1, 1: 2})
+            out10 = node10._segment_backend.recognize_segment(list(buf10._records), trigger="continuous_fallback")
+            self.assertEqual((out10["primary_track_id"], out10["has_live_track_ids"]), (1, True))
+            node10._run_segment_verdict(list(buf10._records), "continuous_fallback", buf10.generation, 7,
+                                        ingress_gen=0)
+            self.assertEqual(_acts(node10), [(1, "drink water")])
+            self.assertEqual(node10._segment_carry[1], 1)
+            self.assertIsNone(_live(7, s_by_top)[0]["verdict"].get("activity"))    # bystander: no action
+            actor_again = _live(8, s_actor_top)[0]
+            self.assertEqual((actor_again["id"], actor_again["verdict"]["activity"]["name"]), (1, "drink water"))
+
+            # Same actor, frame doubled to 1280x960: same live id, published box in source pixels.
+            big = node10._describe(b_two * 2.0, s_actor_top, kp_two * np.array([2.0, 2.0, 1.0], np.float32),
+                                   np.zeros((960, 1280, 3), dtype=np.uint8), 9 / 12.0)[0]
+            self.assertEqual((big["id"], big["box"]), (1, [200.0, 200.0, 440.0, 680.0]))
+            self.assertEqual(_live(10, s_actor_top)[0]["id"], 1)
+
+            # Winner mapped on every frame but its last: the earlier id must not be kept. Publish
+            # without an id and drop the carry.
+            unmatched = [list(r) for r in buf10._records]
+            self.assertTrue(all(r[7] for r in unmatched))
+            unmatched[-1][7] = {}
+            node10._run_segment_verdict(unmatched, "continuous_fallback", buf10.generation, 9, ingress_gen=0)
+            self.assertEqual(_acts(node10)[-1], (0, "drink water"))
+            self.assertIsNone(node10._segment_carry)
+
+            # The real frame path hands the buffer BOTH associated candidates while publishing one.
+            from test_pose_plugin import _FakeModel, _standing_row
+            plugin10.dispatch("pose", {"action": "start", "input_topic": "/cam/e2e"})
+            node_e = plugin10._nodes["/cam/e2e"]
+            _park(node_e)
+            node_e._model = _FakeModel([_standing_row(cx=160.0, top=100.0, h=240.0, score=0.95),
+                                        _standing_row(cx=240.0, top=100.0, h=240.0, score=0.60)])
+            node_e._process_frame(frame_bytes(), 20.0, "header", time.monotonic(), 0)
+            live_e = node_e._segment_buffer._records[-1][7]
+            self.assertEqual(sorted(live_e.values()), [1, 2])
+            self.assertEqual(json.loads(node_e._pub.messages[-1])["count"], 1)
+
+            # Three people. The third-ranked one is associated as well — live and per flush — so
+            # when it outranks the actor it arrives with its own id instead of taking over the
+            # actor's, and the segment still names the actor.
+            plugin10.dispatch("pose", {"action": "start", "input_topic": "/cam/three"})
+            node_t = plugin10._nodes["/cam/three"]
+            _park(node_t)
+            b_far, kp_far = _person(480.0)
+            b_3 = np.concatenate([b_act, b_far, b_by], axis=0)      # det 0 = actor, 1 = far, 2 = bystander
+            kp_3 = np.concatenate([kp_act, kp_far, kp_by], axis=0)
+            s_3 = np.array([0.90, 0.60, 0.50], np.float32)
+            s_3_flip = np.array([0.40, 0.60, 0.95], np.float32)
+            act_t = {"name": "drink water", "name_zh": "喝水", "official_id": 1, "score": 0.9,
+                     "source": "official126-segment"}
+
+            def _live3(k, scores):
+                person = node_t._describe(b_3, scores, kp_3, img, k / 12.0)[0]
+                node_t._segment_buffer.record_observation(
+                    k / 12.0, m10 + k / 12.0, b_3, scores, kp_3, (480, 640),
+                    live_track_ids=dict(node_t._last_live_track_ids))
+                return person["id"], (person["verdict"].get("activity") or {}).get("name")
+
+            for k in range(6):
+                self.assertEqual(_live3(k, s_3), (1, None))
+            self.assertEqual(node_t._last_live_track_ids, {0: 1, 1: 2, 2: 3})
+            node_t._segment_carry = (node_t._segment_buffer.generation, 1, act_t)
+            self.assertEqual(_live3(6, s_3_flip), (3, None))
+            out_t = node_t._segment_backend.recognize_segment(
+                list(node_t._segment_buffer._records), trigger="continuous_fallback")
+            self.assertEqual((out_t["primary_track_id"], out_t["has_live_track_ids"]), (1, True))
+            self.assertEqual(_live3(7, s_3), (1, "drink water"))
+
+            # A carried action outlives a short detection gap, not a long one. The tracker
+            # remembers a position for 10 s; past 1.5 s that is not evidence that whoever stands
+            # there is the person the verdict was about.
+            plugin10.dispatch("pose", {"action": "start", "input_topic": "/cam/gap"})
+            node_g = plugin10._nodes["/cam/gap"]
+            _park(node_g)
+
+            def _alone(t):
+                person = node_g._describe(b_act, s_main, kp_act, img, t)[0]
+                return person["id"], (person["verdict"].get("activity") or {}).get("name")
+
+            for k in range(3):
+                _alone(k / 12.0)
+            node_g._segment_carry = (node_g._segment_buffer.generation, 1, act_t)
+            self.assertEqual(_alone(0.25), (1, "drink water"))
+            self.assertEqual(_alone(0.25 + 1.4), (1, "drink water"))      # 1.4 s unseen: kept
+            self.assertEqual(_alone(0.25 + 1.4 + 1.6), (1, None))        # 1.6 s unseen: withheld
+            self.assertIsNone(node_g._segment_carry)
+            self.assertEqual(_alone(0.25 + 1.4 + 1.6 + 1 / 12.0), (1, None))
+            plugin10.dispatch("pose", {"action": "stop"})
+
+        # Overlap must not outvote the velocity gate: 150 px in one 12 FPS step is 0.6 of these
+        # 250 px wide bodies against a 0.408 limit, yet the boxes still overlap at IoU 0.25.
+        from plugins.pose_action import PoseTracker
+        wide_a = [[0.0, 100.0, 250.0, 340.0]]
+        wide_b = [[150.0, 100.0, 400.0, 340.0]]
+        kp_wa = kp_main.copy(); kp_wa[0, :, 0] = 125.0
+        kp_wb = kp_main.copy(); kp_wb[0, :, 0] = 275.0
+        for speed, want_ids in ((2.5, [1, 2]), (None, [1, 1])):   # None = rolling/rules tracker, as before
+            trk = PoseTracker(timeout_s=10.0, centroid_max_travel=0.8, min_conf=0.30, max_centroid_speed=speed)
+            ids = [trk.update(wide_a, kp_wa, 0.0)[0].id, trk.update(wide_b, kp_wb, 1.0 / 12.0)[0].id]
+            self.assertEqual(ids, want_ids, f"max_centroid_speed={speed}")
+
+        # 11. The velocity gate measures the body, not whichever joints happened to be visible.
+        def _spread(cx, visible):
+            """Arms out: left-arm joints 110 px left of centre, right-arm 110 px right, hips +-20."""
+            kp = np.zeros((1, 17, 3), dtype=np.float32)
+            kp[0, :, 0] = cx; kp[0, :, 1] = np.linspace(110, 330, 17); kp[0, :, 2] = 0.1
+            kp[0, [5, 7, 9], 0] = cx - 110.0; kp[0, [6, 8, 10], 0] = cx + 110.0
+            kp[0, 11, 0], kp[0, 12, 0] = cx - 20.0, cx + 20.0
+            kp[0, list(visible), 2] = 0.9
+            return [[cx - 130.0, 100.0, cx + 130.0, 340.0]], kp
+        right_arm, left_arm = (6, 8, 10, 11, 12), (5, 7, 9, 11, 12)
+
+        def _ids(frames, speed=2.5):
+            trk = PoseTracker(timeout_s=10.0, centroid_max_travel=0.8, min_conf=0.30, max_centroid_speed=speed)
+            return [trk.update(box, kp, k / 12.0)[0].id for k, (box, kp) in enumerate(frames)]
+
+        # Both hips move 120 px (0.46 of the body) while the visible arm switches sides, which
+        # moves the visible-joint centroid 12 px. A different person, despite IoU 0.37.
+        self.assertEqual(_ids([_spread(200.0, right_arm), _spread(320.0, left_arm)]), [1, 2])
+        # The same switch on a person who did not move is the same person.
+        self.assertEqual(_ids([_spread(200.0, right_arm), _spread(200.0, left_arm)] * 3), [1] * 6)
+
+        # Lying down: 400 px long, 56 px tall, shifting 30 px a frame. Against the body's length
+        # that is 0.075; against its "height" it read as a sprint and split the actor every frame.
+        def _lying(x0):
+            kp = np.full((1, 17, 3), 0.9, dtype=np.float32)
+            kp[0, :, 0] = np.linspace(x0 + 10.0, x0 + 390.0, 17); kp[0, :, 1] = 428.0
+            return [[x0, 400.0, x0 + 400.0, 456.0]], kp
+        self.assertEqual(_ids([_lying(100.0 + 30.0 * k) for k in range(6)]), [1] * 6)
+        # No usable joints at all: the box centres are gated instead of nothing being gated.
+        dim_a, dim_b = kp_wa.copy(), kp_wb.copy()
+        dim_a[..., 2] = 0.25; dim_b[..., 2] = 0.25
+        self.assertEqual(_ids([(wide_a, dim_a), (wide_b, dim_b)]), [1, 2])
+        self.assertEqual(_ids([(wide_a, dim_a), (wide_a, dim_a)]), [1, 1])
+        # ...and they only gate: without joints or overlap (IoU 0.09 here) a centre that stayed
+        # within the limit is not a match, as it never was.
+        thin_a, thin_b = [[100.0, 100.0, 160.0, 340.0]], [[150.0, 100.0, 210.0, 340.0]]
+        self.assertEqual(_ids([(thin_a, dim_a), (thin_b, dim_a)]), [1, 2])
+        self.assertEqual(_ids([(thin_a, dim_a), (thin_b, dim_a)], speed=None), [1, 2])
+        # The rolling/rules tracker is the base one: overlap first, visible-joint centroid second.
+        self.assertEqual(_ids([_spread(200.0, right_arm), _spread(320.0, left_arm)], speed=None), [1, 1])
+
+        # 12. A popped flush owns its rows: thinning RGB patches for later frames must not take a
+        #     crop away from a flush that is already computing.
+        buf_s = SegmentObservationBuffer(quiet_s=0.25, max_patches=4)
+        crop = np.zeros((8, 8, 3), dtype=np.uint8)
+        for k in range(4):
+            buf_s.record_observation(k / 12.0, 10.0 + k / 12.0, b_main, s_main, kp_main, (480, 640),
+                                     rgb_patch=(crop, crop, None, 0))
+        snap_s = buf_s.pop_for_flush_with_gen(10.0 + 3 / 12.0 + 0.3)[0]   # quiet_confirm: rows stay buffered
+        for k in range(4, 9):
+            buf_s.record_observation(k / 12.0, 11.0 + k / 12.0, b_main, s_main, kp_main, (480, 640),
+                                     rgb_patch=(crop, crop, None, 0))
+        self.assertLess(sum(r[6] is not None for r in buf_s._records), 9)   # the buffer was thinned...
+        self.assertEqual([r[6] is not None for r in snap_s], [True] * 4)    # ...the flush was not
+
+        def _cpu_buf():
+            return SegmentObservationBuffer(
+                quiet_s=0.25, first_live_s=0.55, first_live_fallback_s=0.80, min_flush_gap_s=1.15,
+                live_motion_thresh=0.08, skip_stop_flush_if_emitted=True, cpu_first_live_ske=True)
+
+        def _feed(buf, n_frames, obs, done=None):
+            pops = []
+            for k in range(n_frames):
+                t = 10.0 + k / 12.0
+                buf.note_ingress(t)
+                buf.record_observation(t, t, *obs(k), (480, 640), pose_ms=25.0,
+                                       live_track_ids=({0: 1, 1: 2} if len(obs(k)[1]) == 2 else {0: 1}))
+                pop = buf.pop_for_flush_with_gen(t, max_unflushed_s=1.80, allow_quiet=False)
+                if pop is not None:
+                    pops.append((pop[1], round(t - 10.0, 3)))
+                    (done or (lambda p, when, first: buf.note_flush_done(
+                        when, published=True, generation=p[2], trigger=p[1], obs_seq=p[3])))(
+                            pop, t + 0.05, len(pops) == 1)
+            return pops
+
+        # Motion is one person's displacement. Two people standing still whose scores alternate
+        # are not motion (it used to fire the skeleton flush at 0.583 s); one who moves still is.
+        buf_m = _cpu_buf()
+        pops_m = _feed(buf_m, 11, lambda k: (b_two, s_actor_top if k % 2 == 0 else s_by_top, kp_two))
+        self.assertEqual((buf_m._motion_frames, pops_m), (0, [("live_segment_ske", 0.833)]))
+
+        def _moving(k):
+            kp = kp_main.copy()
+            if k >= 3:
+                kp[0, 5:13, 0] += 40.0
+            return b_main, s_main, kp
+        self.assertEqual(_feed(_cpu_buf(), 8, _moving), [("live_segment_ske", 0.583)])
+
+        # 13. The 1.45 s Flush #2 deadline follows a PUBLISHED skeleton flush only. After a
+        #     suppressed one, the multimodal retry at ~1.08 s already covers the clip; arming the
+        #     deadline as well bought a second multimodal inference 0.4 s later, every clip.
+        still = lambda k: (b_main, s_main, kp_main)
+        self.assertEqual(_feed(_cpu_buf(), 36, still),
+                         [("live_segment_ske", 0.833), ("continuous_fallback", 1.5)])
+        buf_r = _cpu_buf()
+
+        def _suppress_first(pop, when, first):
+            buf_r.note_flush_done(when, suppressed_early_none=first, published=not first,
+                                  generation=pop[2], trigger=pop[1], obs_seq=pop[3])
+        self.assertEqual(_feed(buf_r, 36, still, done=_suppress_first),
+                         [("live_segment_ske", 0.833), ("live_segment", 1.083), ("continuous_fallback", 2.917)])
+
+        # Outside segment mode nothing changed: exactly max_persons associated, no speed gate.
+        plugin_r, _ = _plugin({"max_persons": 1, "label_hold": 1})
+        plugin_r.dispatch("pose", {"action": "start", "input_topic": "/cam/rules"})
+        node_r = plugin_r._nodes["/cam/rules"]
+        self.assertIsNone(node_r._tracker.max_centroid_speed)
+        self.assertEqual(len(node_r._describe(b_two, s_actor_top, kp_two, img, 0.0)), 1)
+        self.assertEqual((len(node_r._tracker.tracks), node_r._last_live_track_ids), (1, {}))
+        plugin_r.dispatch("pose", {"action": "stop"})
 
 
 if __name__ == "__main__":

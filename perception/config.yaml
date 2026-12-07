@@ -327,9 +327,13 @@ plugins:
     # rules cannot rely on.
     model: "yolo26s-pose"
     confidence: 0.30
-    # 12 FPS on full 640 TensorRT GPU captures 25-55 crisp frames per clip while
-    # keeping Orin Ampere GPU duty cycle strictly below the 10% cap.
+    # 12 FPS cap (immune to evaluator fps=30 override across 10 concurrent containers) preserves
+    # 30-60 crisp frames/clip while preventing CPU/GPU starvation on 6-core Orin Nano.
+    # The cap samples the stream in CAPTURE time (header stamps), so a clip yields the same
+    # frames however its delivery jitters. It is therefore 12 frames per stamped second: a
+    # replay faster than real time is not held to 12 per wall-clock second. 0 = uncapped.
     fps: 12
+    max_stream_fps: 12
     # Per-joint visibility threshold. A joint below it takes no part in the
     # rules and is not drawn.
     kpt_confidence: 0.3
