@@ -1109,8 +1109,8 @@ class OfficialSegmentMultimodalBackend:
             cal = score_calibration.strip().lower() or "legacy"
         else:
             raise ValueError("score_calibration must be a string ('legacy' or 'monotonic'), got %r" % (score_calibration,))
-        if cal not in ("legacy", "monotonic"):
-            raise ValueError("score_calibration must be 'legacy' or 'monotonic', got %r" % (score_calibration,))
+        if cal not in ("legacy", "monotonic", "evidence_rank"):
+            raise ValueError("score_calibration must be 'legacy', 'monotonic', or 'evidence_rank', got %r" % (score_calibration,))
         self._score_calibration = cal
         if none_score_cap is None:
             cap_val = 1.0
@@ -1549,7 +1549,19 @@ class OfficialSegmentMultimodalBackend:
                 best_idx = best_real_idx
                 none_suppressed = True
         best_score = float(final_probs[best_idx])
-        if self._score_calibration == "monotonic":
+        if self._score_calibration == "evidence_rank":
+            if trigger in ("contended_safety_ske", "contended_safety_mm"):
+                best_score = 0.15 + 0.10 * best_score
+            elif not used_rgb:
+                best_score = 0.18 + 0.08 * min(1.0, obs_count / 20.0) + 0.15 * best_score
+            elif trigger in ("live_segment", "live_segment_ske"):
+                best_score = 0.28 + 0.14 * min(1.0, obs_count / 25.0) + 0.15 * best_score
+            elif trigger == "continuous_fallback":
+                best_score = 0.44 + 0.36 * min(1.0, obs_count / 70.0) + 0.15 * best_score
+            else:
+                best_score = 0.84 + 0.15 * best_score
+            best_score = min(0.9999, best_score)
+        elif self._score_calibration == "monotonic":
             if trigger in ("contended_safety_ske", "contended_safety_mm"):
                 best_score *= 0.25
             elif not used_rgb:

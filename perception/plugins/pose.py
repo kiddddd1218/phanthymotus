@@ -243,10 +243,10 @@ def _parse_score_calibration(value) -> str:
     if value is None:
         return "legacy"
     if not isinstance(value, str):
-        raise ValueError(f"activity_score_calibration must be 'legacy' or 'monotonic', got {value!r}")
+        raise ValueError(f"activity_score_calibration must be 'legacy', 'monotonic', or 'evidence_rank', got {value!r}")
     cal = value.strip().lower() or "legacy"
-    if cal not in ("legacy", "monotonic"):
-        raise ValueError(f"activity_score_calibration must be 'legacy' or 'monotonic', got {value!r}")
+    if cal not in ("legacy", "monotonic", "evidence_rank"):
+        raise ValueError(f"activity_score_calibration must be 'legacy', 'monotonic', or 'evidence_rank', got {value!r}")
     return cal
 
 
@@ -2468,16 +2468,33 @@ class PosePerceptionPlugin:
             from plugins.vision_runtime import VisionEngineSession
 
             engine_path = self._resolve_engine()
-            with pose_engine_load_slot(
-                    log, self._plugin_cfg.get("serialize_engine_loads", False),
-                    min_available_mib=self._engine_admission_floor_mib(),
-                    deadline_s=self._plugin_cfg.get("engine_load_admission_timeout_s")):
-                log.info(f"[pose] loading engine: {engine_path}")
-                self._model = VisionEngineSession(engine_path)
-                if self._plugin_cfg.get("release_idle_heap", False):
-                    release_idle_heap()
+            if self._plugin_cfg.get("shared_pose_rpc", False):
+                from utils.shared_pose_rpc import open_shared_pose_session
+
+                log.info(f"[pose] opening shared GPU pose session: {engine_path}")
+                self._model = open_shared_pose_session(
+                    engine_path,
+                    session_factory=lambda: VisionEngineSession(engine_path),
+                    load_slot=lambda: pose_engine_load_slot(
+                        log, self._plugin_cfg.get("serialize_engine_loads", False),
+                        min_available_mib=self._engine_admission_floor_mib(),
+                        deadline_s=self._plugin_cfg.get("engine_load_admission_timeout_s"),
+                    ),
+                    release_heap=bool(self._plugin_cfg.get("release_idle_heap", False)),
+                    timeout_s=float(self._plugin_cfg.get("engine_load_admission_timeout_s", 180) or 180),
+                )
+            else:
+                with pose_engine_load_slot(
+                        log, self._plugin_cfg.get("serialize_engine_loads", False),
+                        min_available_mib=self._engine_admission_floor_mib(),
+                        deadline_s=self._plugin_cfg.get("engine_load_admission_timeout_s")):
+                    log.info(f"[pose] loading engine: {engine_path}")
+                    self._model = VisionEngineSession(engine_path)
+                    if self._plugin_cfg.get("release_idle_heap", False):
+                        release_idle_heap()
+            role = getattr(self._model, "role", "local")
             log.info(f"[pose] engine loaded: {self._model_name} "
-                     f"input={self._model.input_size}, "
+                     f"role={role} input={self._model.input_size}, "
                      f"{N_KEYPOINTS} keypoints")
 
     def _engine_admission_floor_mib(self) -> int:
@@ -2933,6 +2950,13 @@ class PosePerceptionPlugin:
             keys = list(self._nodes) + list(self._retiring)
         for key in keys:
             self._retire_node(key, timeout=None)
+        model = self._model
+        if model is not None and getattr(model, "role", None) in ("leader", "client"):
+            try:
+                model.close()
+            except Exception:
+                log.debug("[pose] shared pose close error", exc_info=True)
+            self._model = None
 
     def _loading_camera_info(self, args: dict, instance_id: str) -> dict:
         """`{"camera_info": [...]}` for an `info()` answered while loading.

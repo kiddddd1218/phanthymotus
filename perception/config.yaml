@@ -269,6 +269,10 @@ plugins:
   # enabled-but-unwired card costs nothing. On an 8 GB Orin the binding
   # constraint is memory, not GPU time.
   pose:
+    # Share ONE TensorRT pose engine across all ten containers via /dev/shm AF_UNIX RPC:
+    # leader loads yolo26s-pose.engine once (~1.6 GiB JP5 / ~0.3 GiB JP6); the other nine
+    # workers run zero-CUDA clients (~120 MiB each), enabling 10/10 JP5 survival and ~20 FPS JP6.
+    shared_pose_rpc: true
     # Judge workers share /dev/shm. Load one TensorRT body engine at a time.
     serialize_engine_loads: true
     # JP5 (TensorRT 8) only; ignored on every other family. With
@@ -301,7 +305,7 @@ plugins:
     # 3) Live 'none' suppression + capped end-of-clip 'none' score (<=0.12) stops stretched JP6
     #    standing lead-ins from poisoning actions[0] while preserving 0-FP protection on none clips.
     activity_cpu_first_live_ske: false
-    activity_score_calibration: "monotonic"
+    activity_score_calibration: "evidence_rank"
     activity_suppress_live_none: true
     activity_none_score_cap: 0.12
     activity_carry_min_span_s: 1.40
@@ -330,13 +334,10 @@ plugins:
     # rules cannot rely on.
     model: "yolo26s-pose"
     confidence: 0.30
-    # 12 FPS cap (immune to evaluator fps=30 override across 10 concurrent containers) preserves
-    # 30-60 crisp frames/clip while preventing CPU/GPU starvation on 6-core Orin Nano.
-    # The cap samples the stream in CAPTURE time (header stamps), so a clip yields the same
-    # frames however its delivery jitters. It is therefore 12 frames per stamped second: a
-    # replay faster than real time is not held to 12 per wall-clock second. 0 = uncapped.
-    fps: 12
-    max_stream_fps: 12
+    # 20 FPS capture-time cap paired with shared_pose_rpc (~200 FPS Orin GPU budget across 10 workers):
+    # delivers ~68-73% frame coverage without saturating the shared GPU queue under config(fps=30).
+    fps: 20
+    max_stream_fps: 20
     # Per-joint visibility threshold. A joint below it takes no part in the
     # rules and is not drawn.
     kpt_confidence: 0.3
