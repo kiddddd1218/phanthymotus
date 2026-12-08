@@ -286,29 +286,32 @@ plugins:
     activity_interval_s: 0.35
     activity_mode: segment
     activity_segment_pause_s: 0.25
-    activity_first_live_s: 0.55
-    activity_first_live_fallback_s: 0.80
-    activity_max_unflushed_s: 1.80
-    activity_min_flush_gap_s: 1.15
+    activity_first_live_s: 1.10
+    activity_first_live_fallback_s: 1.50
+    activity_max_unflushed_s: 1.60
+    activity_min_flush_gap_s: 0.65
     activity_live_motion_thresh: 0.08
     activity_suppress_early_none_s: 1.40
     activity_skip_stop_flush_if_emitted: true
-    # v12 Darvin log runtime fixes:
-    # 1) Fast skeleton-only Flush #1 on CPU fallback (attempted once; retries use full MM)
-    #    prevents short-clip zero-action misses; Flush #2+ and TRT GPU run full multimodal.
-    # 2) Mature carry (T_mat=1.40s on usable pose span, >=0.75s on Flush #2+, clears on mature
-    #    'none' and idle generation resets) prevents early prefixes from dominating votes.
-    # 3) Weak-'none' guard relabels mature weak 'none' ONLY when a credible real action (>=0.05)
-    #    exists; early static prefixes stay withheld for fast retry and keep stop_flush eligible.
-    activity_cpu_first_live_ske: true
+    # v12c first-label / judge-score calibration fixes (calibrated to Darvin JP5+JP6 logs):
+    # 1) Full-multimodal Flush #1 (1.10/1.50s) + 1.60/0.65s cadence (1.75x taper at Flush #3+)
+    #    replaces wasted skeleton-only Flush #1 while reducing total flushes/clip vs v12b.
+    # 2) Monotonic maturity score calibration ensures fuller multimodal flushes cleanly outrank
+    #    early prefixes under max-score ranking (fixing v12's 0.85x continuous_fallback penalty).
+    # 3) Live 'none' suppression + capped end-of-clip 'none' score (<=0.12) stops stretched JP6
+    #    standing lead-ins from poisoning actions[0] while preserving 0-FP protection on none clips.
+    activity_cpu_first_live_ske: false
+    activity_score_calibration: "monotonic"
+    activity_suppress_live_none: true
+    activity_none_score_cap: 0.12
     activity_carry_min_span_s: 1.40
     activity_none_min_prob: 0.92
     activity_none_max_alt_prob: 0.08
     activity_none_min_alt_prob: 0.05
     activity_none_min_span_s: 1.40
-    # Compile action126.onnx + rgb126.onnx once into shared /dev/shm TensorRT engines
-    # (960/512 MiB fail-closed admission, 64 MiB workspace, shared CUDA scratch, CPU fallback).
-    activity_use_tensorrt: true
+    # Disabled for 10-worker JP6 CPU stability: runtime trtexec builds hit OOM/deadline (0/10
+    # promoted in v12 JP6 logs) and stole CPU/RAM from live clips.
+    activity_use_tensorrt: false
     activity_gpu_first_live_s: 0.55
     activity_gpu_first_live_fallback_s: 0.85
     activity_gpu_max_unflushed_s: 0.95

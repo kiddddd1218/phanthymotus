@@ -1085,6 +1085,8 @@ class OfficialSegmentMultimodalBackend:
         none_max_alt_prob: float = 1.0,
         none_min_alt_prob: float = 0.0,
         none_min_span_s: float = 0.0,
+        score_calibration: str = "legacy",
+        none_score_cap: float = 1.0,
     ):
         self.action_backend = action_backend
         self.labels = canonical_labels()
@@ -1101,6 +1103,24 @@ class OfficialSegmentMultimodalBackend:
         self._none_max_alt_prob = max(0.0, float(none_max_alt_prob if none_max_alt_prob is not None else 1.0))
         self._none_min_alt_prob = max(0.0, float(none_min_alt_prob or 0.0))
         self._none_min_span_s = max(0.0, float(none_min_span_s or 0.0))
+        if score_calibration is None:
+            cal = "legacy"
+        elif isinstance(score_calibration, str):
+            cal = score_calibration.strip().lower() or "legacy"
+        else:
+            raise ValueError("score_calibration must be a string ('legacy' or 'monotonic'), got %r" % (score_calibration,))
+        if cal not in ("legacy", "monotonic"):
+            raise ValueError("score_calibration must be 'legacy' or 'monotonic', got %r" % (score_calibration,))
+        self._score_calibration = cal
+        if none_score_cap is None:
+            cap_val = 1.0
+        elif isinstance(none_score_cap, bool):
+            raise ValueError("none_score_cap must be a finite number in [0.0, 1.0], got %r" % (none_score_cap,))
+        else:
+            cap_val = float(none_score_cap)
+            if not math.isfinite(cap_val) or cap_val < 0.0 or cap_val > 1.0:
+                raise ValueError("none_score_cap must be finite in [0.0, 1.0], got %r" % (none_score_cap,))
+        self._none_score_cap = cap_val
         self.last_error: Optional[str] = None
         self._onnx_session_cache = onnx_session_cache
         self._use_tensorrt = bool(use_tensorrt)
@@ -1529,17 +1549,29 @@ class OfficialSegmentMultimodalBackend:
                 best_idx = best_real_idx
                 none_suppressed = True
         best_score = float(final_probs[best_idx])
-        if trigger in ("contended_safety_ske", "contended_safety_mm"):
-            best_score *= 0.45
-        elif trigger in ("live_segment", "live_segment_ske"):
-            if len(times) <= 1:
+        if self._score_calibration == "monotonic":
+            if trigger in ("contended_safety_ske", "contended_safety_mm"):
                 best_score *= 0.25
-            elif len(times) == 2:
-                best_score *= 0.55
-            elif len(times) <= 4:
-                best_score *= 0.80
-        elif trigger == "continuous_fallback":
-            best_score *= 0.85
+            elif not used_rgb:
+                best_score *= 0.30
+            elif trigger in ("live_segment", "live_segment_ske"):
+                best_score *= 0.40 + 0.15 * min(1.0, obs_count / 20.0)
+            elif trigger == "continuous_fallback":
+                best_score *= 0.78 + 0.18 * min(1.0, obs_count / 40.0)
+        else:
+            if trigger in ("contended_safety_ske", "contended_safety_mm"):
+                best_score *= 0.45
+            elif trigger in ("live_segment", "live_segment_ske"):
+                if len(times) <= 1:
+                    best_score *= 0.25
+                elif len(times) == 2:
+                    best_score *= 0.55
+                elif len(times) <= 4:
+                    best_score *= 0.80
+            elif trigger == "continuous_fallback":
+                best_score *= 0.85
+        if best_idx == 37 and 0.0 < self._none_score_cap < 1.0:
+            best_score = min(best_score, self._none_score_cap)
         min_score = float(getattr(self.action_backend, "min_score", 0.0))
         row = self.labels[best_idx]
         activity = None

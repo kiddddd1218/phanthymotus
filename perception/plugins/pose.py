@@ -239,6 +239,28 @@ def _keypoint_level(value) -> str:
     return text if text in KEYPOINT_LEVELS else "off"
 
 
+def _parse_score_calibration(value) -> str:
+    if value is None:
+        return "legacy"
+    if not isinstance(value, str):
+        raise ValueError(f"activity_score_calibration must be 'legacy' or 'monotonic', got {value!r}")
+    cal = value.strip().lower() or "legacy"
+    if cal not in ("legacy", "monotonic"):
+        raise ValueError(f"activity_score_calibration must be 'legacy' or 'monotonic', got {value!r}")
+    return cal
+
+
+def _parse_none_score_cap(value) -> float:
+    if value is None:
+        return 1.0
+    if isinstance(value, bool):
+        raise ValueError(f"activity_none_score_cap must be finite in [0.0, 1.0], got {value!r}")
+    cap = float(value)
+    if not math.isfinite(cap) or cap < 0.0 or cap > 1.0:
+        raise ValueError(f"activity_none_score_cap must be finite in [0.0, 1.0], got {value!r}")
+    return cap
+
+
 def _compact_keypoints(keypoints: np.ndarray) -> list:
     """[x, y] rounded to whole pixels, for a consumer that wants the pose but
     not three decimal places of it."""
@@ -501,6 +523,7 @@ class _PoseNode(Node):
                  activity_skip_stop_flush_if_emitted: bool = False,
                  activity_gpu_cadence: Optional[dict] = None,
                  activity_cpu_first_live_ske: bool = False,
+                 activity_suppress_live_none: bool = False,
                  activity_carry_min_span_s: float = 0.0,
                  activity_none_min_span_s: float = 0.0,
                  segment_backend=None,
@@ -551,6 +574,7 @@ class _PoseNode(Node):
         self._activity_skip_stop_flush_if_emitted = bool(activity_skip_stop_flush_if_emitted)
         self._activity_gpu_cadence = dict(activity_gpu_cadence) if activity_gpu_cadence else None
         self._activity_cpu_first_live_ske = bool(activity_cpu_first_live_ske)
+        self._activity_suppress_live_none = bool(activity_suppress_live_none)
         self._activity_carry_min_span_s = max(0.0, float(activity_carry_min_span_s or 0.0))
         self._activity_none_min_span_s = max(0.0, float(activity_none_min_span_s or 0.0))
         self._segment_backend = segment_backend
@@ -1320,7 +1344,12 @@ class _PoseNode(Node):
                 and legacy_span_s < eff_suppress_s
                 and float(act.get("score", 0.0) or 0.0) < 0.90
             )
-        if should_suppress_early_none:
+        should_suppress_live_none = (
+            self._activity_suppress_live_none
+            and is_none
+            and trigger in ("live_segment", "live_segment_ske", "continuous_fallback")
+        )
+        if should_suppress_early_none or should_suppress_live_none:
             if seg_buf is not None:
                 seg_buf.note_flush_done(
                     done_mono,
@@ -2066,6 +2095,12 @@ class PosePerceptionPlugin:
             plugin_cfg.get("activity_skip_stop_flush_if_emitted", False))
         self._activity_cpu_first_live_ske = bool(
             plugin_cfg.get("activity_cpu_first_live_ske", False))
+        self._activity_score_calibration = _parse_score_calibration(
+            plugin_cfg.get("activity_score_calibration", "legacy"))
+        self._activity_suppress_live_none = bool(
+            plugin_cfg.get("activity_suppress_live_none", False))
+        self._activity_none_score_cap = _parse_none_score_cap(
+            plugin_cfg["activity_none_score_cap"] if "activity_none_score_cap" in plugin_cfg else 1.0)
         self._activity_carry_min_span_s = max(0.0, float(
             plugin_cfg.get("activity_carry_min_span_s", 0.0) or 0.0))
         self._activity_none_min_prob = max(0.0, float(
@@ -2185,6 +2220,12 @@ class PosePerceptionPlugin:
                 "activity_skip_stop_flush_if_emitted", self._activity_skip_stop_flush_if_emitted)),
             "activity_cpu_first_live_ske": bool(icfg.get(
                 "activity_cpu_first_live_ske", self._activity_cpu_first_live_ske)),
+            "activity_score_calibration": _parse_score_calibration(
+                icfg["activity_score_calibration"] if "activity_score_calibration" in icfg else self._activity_score_calibration),
+            "activity_suppress_live_none": bool(icfg.get(
+                "activity_suppress_live_none", self._activity_suppress_live_none)),
+            "activity_none_score_cap": _parse_none_score_cap(
+                icfg["activity_none_score_cap"] if "activity_none_score_cap" in icfg else self._activity_none_score_cap),
             "activity_carry_min_span_s": max(0.0, float(icfg.get(
                 "activity_carry_min_span_s", self._activity_carry_min_span_s) or 0.0)),
             "activity_none_min_prob": max(0.0, float(
@@ -2753,6 +2794,8 @@ class PosePerceptionPlugin:
                     none_max_alt_prob=merged["activity_none_max_alt_prob"],
                     none_min_alt_prob=merged["activity_none_min_alt_prob"],
                     none_min_span_s=merged["activity_none_min_span_s"],
+                    score_calibration=merged["activity_score_calibration"],
+                    none_score_cap=merged["activity_none_score_cap"],
                 )
                 if segment_backend.has_rgb and not segment_backend.is_gpu_accelerated:
                     segment_backend._ensure_rgb_engine()
@@ -2779,6 +2822,7 @@ class PosePerceptionPlugin:
                 activity_skip_stop_flush_if_emitted=merged["activity_skip_stop_flush_if_emitted"],
                 activity_gpu_cadence=merged["activity_gpu_cadence"],
                 activity_cpu_first_live_ske=merged["activity_cpu_first_live_ske"],
+                activity_suppress_live_none=merged["activity_suppress_live_none"],
                 activity_carry_min_span_s=merged["activity_carry_min_span_s"],
                 activity_none_min_span_s=merged["activity_none_min_span_s"],
                 segment_backend=segment_backend,
@@ -3429,6 +3473,12 @@ class PosePerceptionPlugin:
             self._activity_skip_stop_flush_if_emitted = bool(cfg["activity_skip_stop_flush_if_emitted"])
         if "activity_cpu_first_live_ske" in cfg:
             self._activity_cpu_first_live_ske = bool(cfg["activity_cpu_first_live_ske"])
+        if "activity_score_calibration" in cfg:
+            self._activity_score_calibration = _parse_score_calibration(cfg["activity_score_calibration"])
+        if "activity_suppress_live_none" in cfg:
+            self._activity_suppress_live_none = bool(cfg["activity_suppress_live_none"])
+        if "activity_none_score_cap" in cfg:
+            self._activity_none_score_cap = _parse_none_score_cap(cfg["activity_none_score_cap"])
         if "activity_carry_min_span_s" in cfg:
             self._activity_carry_min_span_s = max(0.0, float(cfg["activity_carry_min_span_s"]))
         if "activity_none_min_prob" in cfg:

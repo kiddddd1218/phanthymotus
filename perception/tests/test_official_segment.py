@@ -2220,6 +2220,113 @@ class OfficialSegmentTests(unittest.TestCase):
         self.assertEqual((len(node_r._tracker.tracks), node_r._last_live_track_ids), (1, {}))
         plugin_r.dispatch("pose", {"action": "stop"})
 
+    def test_v12c_monotonic_score_calibration_and_live_none_suppression(self):
+        import yaml
+        from plugins.official_action import OfficialActionBackend
+        from plugins.official_segment import OfficialSegmentMultimodalBackend
+        from plugins.pose import PosePerceptionPlugin
+
+        class _StubExec:
+            def add_node(self, node): pass
+            def remove_node(self, node): pass
+
+        boxes = np.array([[200.0, 80.0, 420.0, 440.0]], dtype=np.float32)
+        scores = np.array([0.95], dtype=np.float32)
+        kp = np.zeros((1, 17, 3), dtype=np.float32)
+        kp[0, :, :2] = 200.0
+        kp[0, :, 2] = 0.9
+        crop = np.full((160, 160, 3), 120, dtype=np.uint8)
+
+        def _recs(n, with_rgb=True):
+            patch = (crop, crop, crop, 0) if with_rgb else None
+            return [[k * 0.1, k * 0.1, boxes, scores, kp, (480, 640), patch] for k in range(n)]
+
+        # 1. Monotonic maturity ordering: ske-only < early live MM < continuous_fallback (grows with n) < quiet_confirm
+        act_be = OfficialActionBackend(
+            manifest_path=self.root / "artifact.json", window_s=5.0, min_score=0.0, engine=_FakeBodyEngine(target_idx=4)
+        )
+        rgb_be = _FakeRgbEngine(target_idx=4)
+        seg = OfficialSegmentMultimodalBackend(
+            act_be, rgb_engine=rgb_be, score_calibration="monotonic", none_score_cap=0.12
+        )
+        s_ske = seg.recognize_segment(_recs(10, with_rgb=False), trigger="live_segment_ske")["activity"]["score"]
+        s_live = seg.recognize_segment(_recs(10, with_rgb=True), trigger="live_segment")["activity"]["score"]
+        s_cf10 = seg.recognize_segment(_recs(10, with_rgb=True), trigger="continuous_fallback")["activity"]["score"]
+        s_cf35 = seg.recognize_segment(_recs(35, with_rgb=True), trigger="continuous_fallback")["activity"]["score"]
+        s_quiet = seg.recognize_segment(_recs(35, with_rgb=True), trigger="quiet_confirm")["activity"]["score"]
+        self.assertLess(s_ske, s_live)
+        self.assertLess(s_live, s_cf10)
+        self.assertLess(s_cf10, s_cf35)
+        self.assertLess(s_cf35, s_quiet)
+        self.assertGreater(s_cf35, 0.85 * s_quiet)  # Fixes v12's 0.85x cap on mature continuous_fallback
+
+        # 2. none_score_cap caps 'none' score <= 0.12 on quiet_confirm while keeping label='none'
+        act_none = OfficialActionBackend(
+            manifest_path=self.root / "artifact.json", window_s=5.0, min_score=0.0, engine=_FakeBodyEngine(target_idx=37)
+        )
+        seg_none = OfficialSegmentMultimodalBackend(
+            act_none, none_min_prob=0.92, none_max_alt_prob=0.08, none_min_alt_prob=0.05,
+            none_min_span_s=1.40, score_calibration="monotonic", none_score_cap=0.12,
+        )
+        res_q_none = seg_none.recognize_segment(_recs(20, with_rgb=False), trigger="quiet_confirm")
+        self.assertEqual(res_q_none["activity"]["name"], "none")
+        self.assertLessEqual(res_q_none["activity"]["score"], 0.12)
+
+        # 3. activity_suppress_live_none withholds mid-clip 'none' (live + continuous_fallback) without
+        #    poisoning /poses or clearing carried real actions, while letting quiet_confirm emit capped 'none'.
+        plugin, _ = _plugin({
+            "action_backend": "official126", "official_action_manifest": str(self.root / "artifact.json"),
+            "activity_mode": "segment", "activity_carry_min_span_s": 1.40, "activity_suppress_early_none_s": 1.40,
+            "activity_none_min_prob": 0.92, "activity_none_max_alt_prob": 0.08, "activity_none_min_alt_prob": 0.05,
+            "activity_none_min_span_s": 1.40, "activity_score_calibration": "monotonic",
+            "activity_suppress_live_none": True, "activity_none_score_cap": 0.12,
+            "fps": 12, "max_stream_fps": 12, "max_persons": 1, "label_hold": 1,
+        })
+        long_recs = _recs(20, with_rgb=False)
+        with patch("plugins.official_action._OnnxEngine", return_value=_FakeBodyEngine(target_idx=37)):
+            plugin.dispatch("pose", {"action": "start", "input_topic": "/cam/v12c_none"})
+            node = plugin._nodes["/cam/v12c_none"]
+            node._run_segment_verdict(long_recs, "live_segment")
+            node._run_segment_verdict(long_recs, "continuous_fallback")
+            self.assertEqual(node._segment_count, 0)
+            # Real action publishes and sets carry; subsequent live 'none' does NOT publish or clear carry
+            node._segment_backend.action_backend._engine = _FakeBodyEngine(target_idx=4)
+            node._run_segment_verdict(long_recs, "continuous_fallback")
+            self.assertEqual(node._segment_count, 1)
+            self.assertEqual((node._last_segment_activity or {}).get("name"), "wear jacket")
+            node._segment_backend.action_backend._engine = _FakeBodyEngine(target_idx=37)
+            node._run_segment_verdict(long_recs, "continuous_fallback")
+            self.assertEqual(node._segment_count, 1)
+            self.assertEqual((node._last_segment_activity or {}).get("name"), "wear jacket")
+            # quiet_confirm DOES emit capped 'none' (<=0.12), well below real action score
+            node._run_segment_verdict(long_recs, "quiet_confirm")
+            self.assertEqual(node._segment_count, 2)
+            pub_acts = [json.loads(m)["persons"][0] for m in node._pub.messages if json.loads(m)["persons"]]
+            self.assertEqual(pub_acts[-1]["activity"], "none")
+            self.assertLessEqual(pub_acts[-1]["activity_score"], 0.12)
+            self.assertGreater(pub_acts[0]["activity_score"], pub_acts[-1]["activity_score"])
+            plugin.dispatch("pose", {"action": "stop"})
+
+        # 4. Strict validation + shipped config.yaml sanity
+        for bad_cal in ("bogus", 123, True):
+            with self.assertRaises(ValueError):
+                OfficialSegmentMultimodalBackend(act_be, score_calibration=bad_cal)
+            with self.assertRaises(ValueError):
+                PosePerceptionPlugin({"activity_score_calibration": bad_cal}, "robot", _StubExec())
+        for bad_cap in (True, False, -0.1, 1.5, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                OfficialSegmentMultimodalBackend(act_be, none_score_cap=bad_cap)
+            with self.assertRaises(ValueError):
+                PosePerceptionPlugin({"activity_none_score_cap": bad_cap}, "robot", _StubExec())
+
+        cfg_yaml = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.yaml").read_text())["plugins"]["pose"]
+        self.assertEqual(cfg_yaml["activity_score_calibration"], "monotonic")
+        self.assertTrue(cfg_yaml["activity_suppress_live_none"])
+        self.assertEqual(cfg_yaml["activity_none_score_cap"], 0.12)
+        self.assertFalse(cfg_yaml["activity_cpu_first_live_ske"])
+        self.assertFalse(cfg_yaml["activity_use_tensorrt"])
+        self.assertEqual(cfg_yaml["max_stream_fps"], 12)
+
 
 if __name__ == "__main__":
     unittest.main()
