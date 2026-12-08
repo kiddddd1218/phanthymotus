@@ -710,7 +710,7 @@ class _PoseNode(Node):
             c_tid = prev[1] if prev is not None else None
             self._segment_carry = (c_gen, c_tid, value)
 
-    def request_stop(self) -> None:
+    def request_stop(self, *, stop_spin: bool = True) -> None:
         """Signal the worker to wind down without taking the lifecycle lock.
 
         stop() must be able to cancel a start() that is still in progress, so
@@ -718,10 +718,10 @@ class _PoseNode(Node):
         """
         self._stop_event.set()
         self._seg_event.set()
-        if self._clip_spin is not None:
+        if stop_spin and self._clip_spin is not None:
             self._clip_spin.request_stop()
 
-    def wait_stopped(self, timeout) -> bool:
+    def wait_stopped(self, timeout, *, wait_spin: bool = True) -> bool:
         """Drain inference and ROS callbacks under one deadline."""
         deadline = None if timeout is None else time.monotonic() + timeout
         if self._worker is not None:
@@ -733,10 +733,24 @@ class _PoseNode(Node):
             self._seg_thread.join(remaining)
             if self._seg_thread.is_alive():
                 return False
-        if self._clip_spin is not None:
+        if wait_spin and self._clip_spin is not None:
             remaining = None if deadline is None else max(0, deadline - time.monotonic())
             return self._clip_spin.wait(remaining)
         return True
+
+    def reconfigure_idle(self, merged: dict) -> None:
+        """Apply mutable per-clip config knobs before reusing a parked node."""
+        with self._lifecycle_lock:
+            self._confidence = float(merged["confidence"])
+            self._kpt_confidence = float(merged["kpt_confidence"])
+            self._max_persons = max(1, int(merged["max_persons"]))
+            self._fps = _fps_number(_finite_fps(merged["fps"], 12.0))
+            self._frame_interval = 1.0 / self._fps
+            self._activity_interval_s = float(merged["activity_interval_s"])
+            if hasattr(self._tracker, "_min_conf"):
+                self._tracker._min_conf = self._kpt_confidence
+            if hasattr(self._tracker, "_label_hold"):
+                self._tracker._label_hold = int(merged["label_hold"])
 
     def _status(self) -> dict:
         return {
@@ -756,10 +770,11 @@ class _PoseNode(Node):
             if self._running:
                 return self._status()
             self._stop_event.clear()
-            if self._input_topic and self._sub is None:
-                self._sub = self.create_subscription(
-                    CompressedImage, self._input_topic, self._image_cb, _LOW_LAT_QOS
-                )
+            if self._input_topic:
+                if self._sub is None:
+                    self._sub = self.create_subscription(
+                        CompressedImage, self._input_topic, self._image_cb, _LOW_LAT_QOS
+                    )
                 if self._segment_backend is not None:
                     self._seg_event.clear()
                     with self._seg_lock:
@@ -781,7 +796,7 @@ class _PoseNode(Node):
                      f"→ {self._output_topic}")
             return self._status()
 
-    def stop(self) -> dict:
+    def stop(self, *, stop_spin: bool = True) -> dict:
         """Stop this node's worker. Does NOT touch the subscription.
 
         Destroying a subscription while the node is still registered with the
@@ -792,9 +807,9 @@ class _PoseNode(Node):
         """
         # Flag first, lock second, so a start() holding the lock sees the flag
         # as soon as it releases rather than this call queueing behind it.
-        self.request_stop()
+        self.request_stop(stop_spin=stop_spin)
         with self._lifecycle_lock:
-            self.wait_stopped(None)
+            self.wait_stopped(None, wait_spin=stop_spin)
             self._worker = None
             self._seg_thread = None
             with self._seg_lock:
@@ -810,6 +825,7 @@ class _PoseNode(Node):
             seg_buf = getattr(self, "_segment_buffer", None)
             if seg_buf is not None:
                 seg_buf.reset()
+            self._segment_count = 0
             self._segment_carry = None
             self._live_ref_wh = None
             self._last_live_track_ids = {}
@@ -820,6 +836,18 @@ class _PoseNode(Node):
             self._last_posture_conf = 0.0
             self._last_rgb_patch_mono = 0.0
             self._rgb_patch_count = 0
+            self._last_inference_time = 0.0
+            self._last_capture_time = None
+            self._capture_clock = None
+            self._processed_capture_time = None
+            self._processed_capture_clock = None
+            self._detect_count = 0
+            self._person_count = 0
+            self._last_actions = {}
+            self._last_prediction = {}
+            self._recent_gestures = []
+            self._gesture_count = 0
+            self._trace_first_action = trace_enabled()
             self._last_genuine_header_t = None
             self._last_genuine_header_ns = None
             self._last_genuine_header_mono = 0.0
@@ -2152,7 +2180,9 @@ class PosePerceptionPlugin:
         self._hand_load_error: Optional[str] = None
         self._hand_model_lock = threading.Lock()
 
+        self._reuse_idle_nodes = bool(plugin_cfg.get("reuse_idle_nodes", False))
         self._nodes: dict[str, _PoseNode] = {}
+        self._idle_nodes: dict[str, tuple[_PoseNode, tuple]] = {}
         self._retiring: dict[str, Future] = {}
         self._pending_starts: dict[str, tuple[str, dict]] = {}
         self._shutting_down = False
@@ -2787,8 +2817,42 @@ class PosePerceptionPlugin:
 
     # ── node lifecycle ───────────────────────────────────────────────────
 
+    @staticmethod
+    def _node_reuse_sig(input_topic: str, merged: dict) -> tuple:
+        return (
+            input_topic or "",
+            merged.get("publish_keypoints"),
+            bool(merged.get("publish_bbox", True)),
+            bool(merged.get("publish_overlay", False)),
+            bool(merged.get("publish_gesture_events", True)),
+            tuple(merged.get("gesture_whitelist") or ()),
+            merged.get("hands"),
+            merged.get("publish_hand_keypoints"),
+            merged.get("activity_mode"),
+            merged.get("action_backend"),
+            merged.get("darvin_candidate"),
+            merged.get("official_action_manifest"),
+            bool(merged.get("activity_use_tensorrt", False)),
+            merged.get("activity_score_calibration"),
+            float(merged.get("activity_none_score_cap", 0.0) or 0.0),
+            float(merged.get("activity_none_min_prob", 0.0) or 0.0),
+            float(merged.get("activity_none_max_alt_prob", 0.0) or 0.0),
+            float(merged.get("activity_none_min_alt_prob", 0.0) or 0.0),
+            float(merged.get("activity_none_min_span_s", 0.0) or 0.0),
+        )
+
+    def _destroy_node_handle(self, node: _PoseNode) -> None:
+        if node._clip_spin is None:
+            if self._executor is not None:
+                self._executor.remove_node(node)
+        else:
+            node._clip_spin.close(node)
+            node._clip_spin = None
+        node.destroy_node()
+
     def _start_node(self, node_key: str, input_topic: str):
-        """Activate one fresh node after its previous clip has retired."""
+        """Activate one fresh or reused idle node after its previous clip has retired."""
+        stale_idle = None
         with self._nodes_lock:
             if self._shutting_down:
                 return {"state": "idle"}
@@ -2797,6 +2861,33 @@ class PosePerceptionPlugin:
             if node_key in self._nodes:
                 return self._nodes[node_key]._status()
             merged = self._merged_config(node_key)
+            sig = self._node_reuse_sig(input_topic, merged)
+            idle = self._idle_nodes.pop(node_key, None)
+            if idle is not None:
+                idle_node, idle_sig = idle
+                if (self._reuse_idle_nodes and input_topic
+                        and idle_sig == sig and idle_node._model is self._model):
+                    idle_node.reconfigure_idle(merged)
+                    status = idle_node.start()
+                    self._nodes[node_key] = idle_node
+                    log.info(f"[pose] node reused (background): {input_topic}")
+                    return status
+                stale_idle = idle_node
+        if stale_idle is not None:
+            try:
+                stale_idle.stop(stop_spin=True)
+                self._destroy_node_handle(stale_idle)
+            except Exception:
+                log.exception("failed to discard incompatible idle pose node %s", node_key)
+        with self._nodes_lock:
+            if self._shutting_down:
+                return {"state": "idle"}
+            if node_key in self._retiring:
+                return self._restart_status(node_key)
+            if node_key in self._nodes:
+                return self._nodes[node_key]._status()
+            merged = self._merged_config(node_key)
+            sig = self._node_reuse_sig(input_topic, merged)
             classifier = self._classifier_for(merged)
             segment_backend = None
             if (merged.get("activity_mode") == "segment"
@@ -2860,6 +2951,7 @@ class PosePerceptionPlugin:
                 node.stop()
                 node.destroy_node()
                 raise
+            node._reuse_sig = sig
             self._nodes[node_key] = node
         log.info(f"[pose] node started (background): {input_topic}")
         return status
@@ -2870,39 +2962,46 @@ class PosePerceptionPlugin:
             return {"state": "error", "message": str(retirement.exception())}
         return {"state": "loading", "message": "Previous pose clip is stopping"}
 
-    def _retire_node(self, node_key: str, timeout=3.0) -> Optional[dict]:
+    def _retire_node(self, node_key: str, timeout=3.0, *, destroy: bool = False) -> Optional[dict]:
         """Bound the MCP wait while retaining ownership until teardown finishes."""
         with self._nodes_lock:
             retirement = self._retiring.get(node_key)
             self._pending_starts.pop(node_key, None)
             self._upstream_camera.pop(node_key, None)
             node = None
+            park = False
             if retirement is None:
                 node = self._nodes.pop(node_key, None)
                 if node is None:
                     return None
+                park = bool(
+                    self._reuse_idle_nodes
+                    and not destroy
+                    and not self._shutting_down
+                    and node_key != "__warmup__"
+                    and bool(node._input_topic)
+                )
                 retirement = Future()
                 self._retiring[node_key] = retirement
         if node is not None:
             try:
-                node.request_stop()
-                drained = node.wait_stopped(timeout)
+                node.request_stop(stop_spin=not park)
+                drained = node.wait_stopped(timeout, wait_spin=not park)
             except Exception as error:
                 retirement.set_exception(error)
                 raise
             if drained:
-                self._finish_retirement(node_key, node, retirement)
+                self._finish_retirement(node_key, node, retirement, park=park)
             else:
                 log.warning("pose instance %s still draining after %.1fs", node_key, timeout)
                 thread = threading.Thread(target=self._finish_retirement,
                                           args=(node_key, node, retirement),
+                                          kwargs={"park": park},
                                           name="pose_clip_retire", daemon=True)
                 try:
                     thread.start()
                 except RuntimeError:
-                    # Thread creation can fail under resource pressure. The
-                    # current request still owns cleanup in that case.
-                    self._finish_retirement(node_key, node, retirement)
+                    self._finish_retirement(node_key, node, retirement, park=park)
                 return retirement.result() if retirement.done() else {"state": "stopping"}
         try:
             return retirement.result(timeout=timeout)
@@ -2911,22 +3010,19 @@ class PosePerceptionPlugin:
                 return retirement.result()
             return {"state": "stopping"}
 
-    def _finish_retirement(self, key, node, retirement):
+    def _finish_retirement(self, key, node, retirement, *, park: bool = False):
+        park_now = bool(park and not self._shutting_down)
         try:
-            result = node.stop()
-            if node._clip_spin is None:
-                self._executor.remove_node(node)
-            else:
-                node._clip_spin.close(node)
-                node._clip_spin = None
-            node.destroy_node()
-            del node
-            if self._plugin_cfg.get("release_idle_heap", False):
-                import gc
-                gc.collect()
-                release_idle_heap()
-            if trace_enabled() and key == "__warmup__":
-                log_process_memory(log, "pose.warmup_retired")
+            result = node.stop(stop_spin=not park_now)
+            if not park_now:
+                self._destroy_node_handle(node)
+                del node
+                if self._plugin_cfg.get("release_idle_heap", False):
+                    import gc
+                    gc.collect()
+                    release_idle_heap()
+                if trace_enabled() and key == "__warmup__":
+                    log_process_memory(log, "pose.warmup_retired")
         except Exception as error:
             log.exception("failed to retire pose instance %s", key)
             with self._nodes_lock:
@@ -2935,6 +3031,15 @@ class PosePerceptionPlugin:
             return
         with self._nodes_lock:
             del self._retiring[key]
+            if park_now and not self._shutting_down:
+                self._idle_nodes[key] = (node, getattr(node, "_reuse_sig", None))
+            elif park_now:
+                # Shutdown raced with parking; tear down cleanly now.
+                try:
+                    node.stop(stop_spin=True)
+                    self._destroy_node_handle(node)
+                except Exception:
+                    log.exception("failed to destroy parked pose instance %s during shutdown", key)
             pending = None if self._shutting_down else self._pending_starts.pop(key, None)
             if pending is not None:
                 try:
@@ -2948,8 +3053,16 @@ class PosePerceptionPlugin:
             self._shutting_down = True
             self._pending_starts.clear()
             keys = list(self._nodes) + list(self._retiring)
+            idle_items = list(self._idle_nodes.values())
+            self._idle_nodes.clear()
         for key in keys:
-            self._retire_node(key, timeout=None)
+            self._retire_node(key, timeout=None, destroy=True)
+        for idle_node, _ in idle_items:
+            try:
+                idle_node.stop(stop_spin=True)
+                self._destroy_node_handle(idle_node)
+            except Exception:
+                log.exception("failed to destroy idle pose node on shutdown")
         model = self._model
         if model is not None and getattr(model, "role", None) in ("leader", "client"):
             try:

@@ -2163,3 +2163,100 @@ def test_pose_cpu_session_accepts_square_sizes_and_rejects_bad_shapes(tmp_path):
     _make_dummy_pose_onnx(bad, [1, 3, 300, 300], [1, 300, 57])
     with pytest.raises(ValueError, match="need float32"):
         PoseCpuSession(str(bad))
+
+
+def test_reuse_idle_nodes_avoids_destroy_node_and_resets_clip_state():
+    """Reusing parked per-topic nodes avoids 600+ FastDDS destroy_node() cycles (exit 139)."""
+    plugin, executor = _plugin({"reuse_idle_nodes": True, "fps": 20})
+    topic = "/benchmark/camera/image/pose_reuse_0"
+    start = {"action": "start", "input_topic": topic, "instance_id": topic}
+    stop = {"action": "stop", "instance_id": topic}
+
+    assert plugin.dispatch("pose", start)["state"] == "running"
+    n1 = plugin._nodes[topic]
+    n1._detect_count = 42
+    n1._last_actions = {1: "drink water"}
+    n1._segment_count = 3
+    sub_cnt = len(n1.subscriptions)
+
+    # Stop parks the node without destroying it, resets state, and hides it from active _nodes
+    assert plugin.dispatch("pose", stop)["state"] == "idle"
+    assert plugin._nodes == {}
+    assert not n1.destroyed
+    assert n1 in executor.nodes
+    assert n1._detect_count == 0 and n1._last_actions == {} and n1._segment_count == 0
+    # Stray frames arriving while parked must be ignored cleanly
+    n1._image_cb(_FakeCompressedImage(b"stale"))
+    assert n1._frame_queue.empty()
+
+    # Mutable per-clip config(fps=15) reuses the exact same ROS node with updated fps
+    plugin.dispatch("pose", {"action": "config", "instance_id": topic, "fps": 15})
+    assert plugin.dispatch("pose", start)["state"] == "running"
+    n2 = plugin._nodes[topic]
+    assert n2 is n1
+    assert n2._fps == 15 and len(n2.subscriptions) == sub_cnt and not n1.destroyed
+
+    # Repeat stop->start cycles; destroy_node is still never called
+    for fps in (30, 12, 20):
+        assert plugin.dispatch("pose", stop)["state"] == "idle"
+        plugin.dispatch("pose", {"action": "config", "instance_id": topic, "fps": fps})
+        assert plugin.dispatch("pose", start)["state"] == "running"
+        assert plugin._nodes[topic] is n1 and n1._fps == fps
+
+    # Structural change (publish_overlay) cleanly destroys old node and creates a new one
+    assert plugin.dispatch("pose", stop)["state"] == "idle"
+    plugin.dispatch("pose", {"action": "config", "instance_id": topic, "publish_overlay": True})
+    assert plugin.dispatch("pose", start)["state"] == "running"
+    n3 = plugin._nodes[topic]
+    assert n3 is not n1 and n1.destroyed and not n3.destroyed
+
+    # Park n3 and verify shutdown() destroys parked idle nodes cleanly
+    assert plugin.dispatch("pose", stop)["state"] == "idle"
+    assert not n3.destroyed
+    plugin.shutdown()
+    assert n3.destroyed and plugin._idle_nodes == {}
+
+
+def test_reuse_idle_nodes_keeps_clip_spin_executor_alive_until_shutdown(monkeypatch):
+    """Exact JP6 production path (executor=None + PoseClipSpin): spin stays alive across clips."""
+    import rclpy.executors
+
+    closed = []
+
+    class _SpinExec(_FakeExecutor):
+        def __init__(self):
+            super().__init__()
+            self.woken = threading.Event()
+
+        def spin_once(self, timeout_sec):
+            self.woken.wait(min(timeout_sec, 0.05))
+
+        def wake(self):
+            self.woken.set()
+
+        def shutdown(self):
+            closed.append(self)
+
+    monkeypatch.setattr(rclpy.executors, "SingleThreadedExecutor", _SpinExec)
+    plugin = pose_plugin.PosePerceptionPlugin({"reuse_idle_nodes": True, "fps": 20}, "testns", None)
+    plugin._model = _FakeModel()
+    topic = "/benchmark/camera/image/pose_spin_reuse"
+    start = {"action": "start", "input_topic": topic, "instance_id": topic}
+    stop = {"action": "stop", "instance_id": topic}
+    try:
+        assert plugin.dispatch("pose", start)["state"] == "running"
+        n1 = plugin._nodes[topic]
+        spin1 = n1._clip_spin
+        assert spin1 is not None and not closed
+        for _ in range(4):
+            assert plugin.dispatch("pose", stop)["state"] == "idle"
+            assert not n1.destroyed and not closed and n1._clip_spin is spin1
+            assert plugin.dispatch("pose", start)["state"] == "running"
+            assert plugin._nodes[topic] is n1 and n1._clip_spin is spin1
+        assert plugin.dispatch("pose", stop)["state"] == "idle"
+        assert not n1.destroyed and not closed
+    finally:
+        plugin.shutdown()
+    assert n1.destroyed and len(closed) == 1
+
+

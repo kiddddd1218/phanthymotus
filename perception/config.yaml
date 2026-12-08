@@ -273,6 +273,10 @@ plugins:
     # leader loads yolo26s-pose.engine once (~1.6 GiB JP5 / ~0.3 GiB JP6); the other nine
     # workers run zero-CUDA clients (~120 MiB each), enabling 10/10 JP5 survival and ~20 FPS JP6.
     shared_pose_rpc: true
+    # Keep each stopped per-topic rclpy.Node parked and reuse it across consecutive clips on
+    # the same topic (resetting all tracker/segment state), avoiding 600+ FastDDS destroy_node()
+    # cycles that trigger SIGSEGV (exit 139) on ROS2 Humble JP6 and saving ~1s/clip reconnect.
+    reuse_idle_nodes: true
     # Judge workers share /dev/shm. Load one TensorRT body engine at a time.
     serialize_engine_loads: true
     # JP5 (TensorRT 8) only; ignored on every other family. With
