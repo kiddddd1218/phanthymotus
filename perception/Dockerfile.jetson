@@ -688,7 +688,7 @@ ENV LD_LIBRARY_PATH="/opt/asr-language-id/lib:${LD_LIBRARY_PATH}"
 # contains the prebuilt CUDA libraries/headers for both JetPack lines and the
 # Q5 GGML model + resident LoRAs; whisper_turbo_worker.cc links libwhisper.so
 # with g++ (no nvcc needed in the runtime image).
-ARG TURBO_Q5=1
+ARG TURBO_Q5=0
 ARG TURBO_RELEASE_BASE=http://172.28.4.81:34567/wangxinghong/asr/releases
 ARG TURBO_RELEASE_REVISION=v9-lid2-20261204-r2
 ARG TURBO_MANIFEST_SHA256=41bdef881326ce274d9702dc93f0605287cded4b8bd90d49efc28b17a46d89f4
@@ -724,6 +724,42 @@ RUN if [ "${TURBO_Q5}" = "1" ]; then \
       python3 -c "import yaml; p='/work/config.yaml'; cfg=yaml.safe_load(open(p)); [v.update(enabled=(k=='asr')) for k,v in cfg['plugins'].items() if isinstance(v,dict)]; a=cfg['plugins']['asr']; a.update(asr_model='whisper-turbo-q5', model_dir='/opt/asr-models/turbo', device='gpu', num_threads=2, language='auto', warmup=False, save_vad_segments=False); a['vad'].update(silence_ms=700, pre_roll_ms=250); a['kws']['trigger_mode']='vad'; yaml.safe_dump(cfg, open(p,'w'), allow_unicode=True, sort_keys=False)"; \
     fi
 ENV LD_LIBRARY_PATH="/opt/whisper-turbo/lib:${LD_LIBRARY_PATH}"
+
+# Single-model Qwen3-ASR-1.7B Q5_0 profile, layered on the icefall release above
+# (that release supplies the numeric FST grammar). The pinned JuiceFS HTTP release
+# contains the prebuilt GGML CUDA libraries/headers for both JetPack lines and the
+# fine-tuned Q5_0 GGUF model; build_worker.sh compiles qwen3_asr_worker with g++
+# (C++17, no nvcc needed in the runtime image).
+ARG QWEN3_ASR=1
+ARG QWEN3_RELEASE_BASE=http://172.28.4.81:34567/wangxinghong/asr/releases
+ARG QWEN3_RELEASE_REVISION=v10-qwen3-asr-20261208-r1
+ARG QWEN3_MANIFEST_SHA256=26c13aadce073ce6d15957fbc4bb0a0b10825d355d614aa733ee1f4d83aacc70
+COPY perception/utils/install_qwen3_asr.py /tmp/install_qwen3_asr.py
+COPY perception/native/qwen3-asr/ /work/native/qwen3-asr/
+RUN if [ "${QWEN3_ASR}" = "1" ]; then \
+      python3 /tmp/install_qwen3_asr.py \
+        --base-url "${QWEN3_RELEASE_BASE}" \
+        --revision "${QWEN3_RELEASE_REVISION}" \
+        --manifest-sha256 "${QWEN3_MANIFEST_SHA256}" \
+        --jp "${JP_VERSION}" && \
+      if ! command -v g++ >/dev/null; then \
+        mv /usr/sbin/ldconfig /usr/sbin/ldconfig.real && \
+        printf '#!/bin/sh\nexit 0\n' > /usr/sbin/ldconfig && chmod +x /usr/sbin/ldconfig && \
+        apt-get update && apt-get install -y --no-install-recommends g++ && \
+        mv -f /usr/sbin/ldconfig.real /usr/sbin/ldconfig && \
+        { ldconfig || true; } && rm -rf /var/lib/apt/lists/*; \
+      fi && \
+      mkdir -p /opt/qwen3-asr/bin && \
+      WORKER_OUT="/opt/qwen3-asr/bin/qwen3_asr_worker" && \
+      if [ "${JP_VERSION}" = "511" ]; then \
+        WORKER_OUT="/opt/qwen3-asr/bin/qwen3_asr_worker.native"; \
+      fi && \
+      sh /work/native/qwen3-asr/build_worker.sh \
+        /opt/qwen3-asr/include /opt/qwen3-asr/lib "${WORKER_OUT}" -DQWEN3_GGML_095 && \
+      chmod +x /opt/qwen3-asr/bin/qwen3_asr_worker "${WORKER_OUT}" && \
+      python3 -c "import yaml; p='/work/config.yaml'; cfg=yaml.safe_load(open(p)); [v.update(enabled=(k=='asr')) for k,v in cfg['plugins'].items() if isinstance(v,dict)]; a=cfg['plugins']['asr']; a.update(asr_model='qwen3-asr-q5', model_dir='/opt/asr-models/qwen3-asr', device='gpu', num_threads=2, language='auto', warmup=False, save_vad_segments=False); a['vad'].update(silence_ms=700, pre_roll_ms=250); a['kws']['trigger_mode']='vad'; yaml.safe_dump(cfg, open(p,'w'), allow_unicode=True, sort_keys=False)"; \
+    fi
+ENV LD_LIBRARY_PATH="/opt/qwen3-asr/lib:${LD_LIBRARY_PATH}"
 
 
 # The existing Chinese recipe needs the prefix-enabled runtime for each ABI.

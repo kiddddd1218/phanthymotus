@@ -17,13 +17,36 @@ def _digit_sequence(words):
     result = []
     index = 0
     while index < len(words):
-        count = {"double": 2, "triple": 3}.get(words[index], 1)
+        word = words[index]
+        if word.isdigit():
+            result.append(word)
+            index += 1
+            continue
+        count = {"double": 2, "triple": 3}.get(word, 1)
         if count > 1:
             index += 1
-        if index == len(words) or words[index] not in _DIGITS:
-            return None
-        result.append(_DIGITS[words[index]] * count)
-        index += 1
+            if index == len(words) or words[index] not in _DIGITS:
+                return None
+            result.append(_DIGITS[words[index]] * count)
+            index += 1
+            continue
+        if word in _DIGITS:
+            result.append(_DIGITS[word])
+            index += 1
+            continue
+        if word in _SMALL:
+            result.append(str(_SMALL[word]))
+            index += 1
+            continue
+        if word in _TENS:
+            val = _TENS[word]
+            index += 1
+            if index < len(words) and words[index] in _SMALL and 1 <= _SMALL[words[index]] <= 9:
+                val += _SMALL[words[index]]
+                index += 1
+            result.append(str(val))
+            continue
+        return None
     return "".join(result)
 
 
@@ -78,11 +101,11 @@ def normalize_long_numeric_dictation(text, language):
     """
     core = text.strip().rstrip(".!?。！？").strip().lower()
     value = None
-    if language == "en" and re.fullmatch(r"[a-z\s,\-]+", core):
-        words = re.findall(r"[a-z]+", core)
+    if language == "en" and re.fullmatch(r"[a-z0-9\s,\-]+", core):
+        words = re.findall(r"[a-z]+|\d+", core)
         if words:
             value = _digit_sequence(words)
-            if value is None:
+            if value is None and all(w.isalpha() for w in words):
                 value = _cardinal(words)
     elif language == "zh":
         digits = dict(zip("零一二三四五六七八九", "0123456789"))

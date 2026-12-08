@@ -8,6 +8,8 @@ from plugins.numeric_dictation import normalize_long_numeric_dictation
 
 @pytest.mark.parametrize('text, language, expected', [
     ('zero seven two six double one nine triple eight.', 'en', '0726119888'),
+    ('Eighteen six zero two two three three three four five.', 'en', '18602233345'),
+    ('Twenty one 6692233345.', 'en', '216692233345'),
     ('Seven billion two hundred and sixty million nine hundred eighteen thousand forty two.', 'en', '7260918042'),
     ('one million and seventeen', 'en', '1000017'),
     ('七二六零九一八零四二。', 'zh', '7260918042'),
