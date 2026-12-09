@@ -732,8 +732,8 @@ ENV LD_LIBRARY_PATH="/opt/whisper-turbo/lib:${LD_LIBRARY_PATH}"
 # (C++17, no nvcc needed in the runtime image).
 ARG QWEN3_ASR=1
 ARG QWEN3_RELEASE_BASE=http://172.28.4.81:34567/wangxinghong/asr/releases
-ARG QWEN3_RELEASE_REVISION=v10-qwen3-asr-20261208-r1
-ARG QWEN3_MANIFEST_SHA256=26c13aadce073ce6d15957fbc4bb0a0b10825d355d614aa733ee1f4d83aacc70
+ARG QWEN3_RELEASE_REVISION=v11-qwen3-asr-20261208-r2
+ARG QWEN3_MANIFEST_SHA256=770ac53dae5aafda807e6c6155a2c8dc4cef15254287b705d447e08c52f884ef
 COPY perception/utils/install_qwen3_asr.py /tmp/install_qwen3_asr.py
 COPY perception/native/qwen3-asr/ /work/native/qwen3-asr/
 RUN if [ "${QWEN3_ASR}" = "1" ]; then \
