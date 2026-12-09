@@ -17,29 +17,29 @@
   },
   "official126_streaming": {
     "backend": "official126",
-    "revision": "darvin314-v12-runtime-fix-20261203",
-    "base_url": "https://github.com/kiddddd1218/phanthymotus/releases/download/darvin314-v12-runtime-fix-20261203",
-    "cache_directory": "official126_streaming-v12-20261203",
+    "revision": "darvin314-v16r5-20261209",
+    "base_url": "https://github.com/kiddddd1218/phanthymotus/releases/download/darvin314-v16r5-20261209",
+    "cache_directory": "official126_streaming-v16r5-20261209",
     "files": {
       "action126.onnx": {
-        "size": 3483282,
-        "sha256": "1aaaffe1a11e363355b7971b9aeb4de37b4079fec1ceb4193b8e5e9bb4c0dba7"
+        "size": 3351956,
+        "sha256": "3817141fa7a096532f22d59f92f3417949d39bb852923e29e7c822cac142abda"
       },
       "rgb126.onnx": {
-        "size": 1714932,
-        "sha256": "3c43707ce872b7b816aea7499d6125096fdfea3ce66ba79aca06848e85bcd006"
+        "size": 1754191,
+        "sha256": "51d2cd83e04d36714e4138a16acc010c635efbbe90307c3101bbd2ea04e9a692"
       },
       "artifact.json": {
-        "size": 19451,
-        "sha256": "9bf36ca4038bc40fda34b6d2f241eed9cacb9a05c18802720c0c4dfbfc14f7e6"
+        "size": 18231,
+        "sha256": "9c01524c6f9b2f4ea355b1a8e99dd974f5e5f9626d67d4fcedc40c314a2a1554"
       },
       "calibration.json": {
-        "size": 363,
-        "sha256": "b8d1f177a5d554091746af57bb66377f7e89ea35683ae4e8b069447a822179db"
+        "size": 319,
+        "sha256": "ea1cfc597de23f5ee51130011b647a1386ee943dd25e24bfd91eba5cec0ccfe3"
       },
       "router_calibration.json": {
-        "size": 732,
-        "sha256": "52c5ee31c10d268cc1661a0e2eb84774de6f871268b55d7994a93a1de02ebcb6"
+        "size": 1942,
+        "sha256": "9d94dc08b914b9fbff922671dcd6212e6679af1c0f608e624473c3ad7d2e65ed"
       }
     }
   }

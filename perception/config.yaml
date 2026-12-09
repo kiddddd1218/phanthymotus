@@ -293,10 +293,12 @@ plugins:
     hands: false
     activity_interval_s: 0.35
     activity_mode: segment
-    activity_segment_pause_s: 0.25
-    activity_first_live_s: 1.10
-    activity_first_live_fallback_s: 1.50
-    activity_max_unflushed_s: 1.60
+    # v16-r5 short-clip silence fix (calibrated to v13 real Darvin 10-container log where
+    # 30/612 short clips <=1.6s missed live flush & post-clip drain window):
+    activity_segment_pause_s: 0.14
+    activity_first_live_s: 0.75
+    activity_first_live_fallback_s: 1.00
+    activity_max_unflushed_s: 1.45
     activity_min_flush_gap_s: 0.65
     activity_live_motion_thresh: 0.08
     activity_suppress_early_none_s: 1.40
