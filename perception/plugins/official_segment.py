@@ -1551,15 +1551,19 @@ class OfficialSegmentMultimodalBackend:
         best_score = float(final_probs[best_idx])
         if self._score_calibration == "evidence_rank":
             if trigger in ("contended_safety_ske", "contended_safety_mm"):
-                best_score = 0.15 + 0.10 * best_score
+                best_score = 0.15 + 0.08 * best_score
             elif not used_rgb:
-                best_score = 0.18 + 0.08 * min(1.0, obs_count / 20.0) + 0.15 * best_score
-            elif trigger in ("live_segment", "live_segment_ske"):
-                best_score = 0.28 + 0.14 * min(1.0, obs_count / 25.0) + 0.15 * best_score
-            elif trigger == "continuous_fallback":
-                best_score = 0.44 + 0.36 * min(1.0, obs_count / 70.0) + 0.15 * best_score
+                best_score = 0.18 + 0.08 * min(1.0, obs_count / 20.0) + 0.08 * best_score
             else:
-                best_score = 0.84 + 0.15 * best_score
+                # Strictly monotonic in real observation evidence (`obs_count`) across ALL
+                # multimodal triggers so a premature mid-clip `quiet_confirm` (e.g. 2-5 poses
+                # during a 10-container scheduling gap) can NEVER outrank a fuller clip flush.
+                ev = min(1.0, float(obs_count) / 60.0) ** 0.55
+                trig_bonus = (
+                    0.04 if trigger in ("quiet_confirm", "stop_flush")
+                    else (0.02 if trigger == "continuous_fallback" else 0.0)
+                )
+                best_score = 0.28 + 0.58 * ev + trig_bonus + 0.06 * best_score
             best_score = min(0.9999, best_score)
         elif self._score_calibration == "monotonic":
             if trigger in ("contended_safety_ske", "contended_safety_mm"):

@@ -2328,15 +2328,18 @@ class OfficialSegmentTests(unittest.TestCase):
         e_cf15 = seg_er.recognize_segment(_recs(15, with_rgb=True), trigger="continuous_fallback")["activity"]["score"]
         e_cf55 = seg_er.recognize_segment(_recs(55, with_rgb=True), trigger="continuous_fallback")["activity"]["score"]
         e_quiet = seg_er.recognize_segment(_recs(55, with_rgb=True), trigger="quiet_confirm")["activity"]["score"]
+        e_quiet_early = seg_er.recognize_segment(_recs(3, with_rgb=True), trigger="quiet_confirm")["activity"]["score"]
         self.assertLess(e_ske, e_live)
         self.assertLess(e_live, e_cf15)
         self.assertLess(e_cf15, e_cf55)
         self.assertLess(e_cf55, e_quiet)
         self.assertGreaterEqual(e_quiet, 0.84)
+        self.assertLess(e_quiet_early, e_cf15)
 
         cfg_yaml = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.yaml").read_text())["plugins"]["pose"]
         self.assertTrue(cfg_yaml["shared_pose_rpc"])
         self.assertEqual(cfg_yaml["activity_score_calibration"], "evidence_rank")
+        self.assertGreaterEqual(cfg_yaml["activity_segment_pause_s"], 0.25)
         self.assertTrue(cfg_yaml["activity_suppress_live_none"])
         self.assertEqual(cfg_yaml["activity_none_score_cap"], 0.12)
         self.assertFalse(cfg_yaml["activity_cpu_first_live_ske"])
