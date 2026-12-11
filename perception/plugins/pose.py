@@ -2141,6 +2141,8 @@ class PosePerceptionPlugin:
             plugin_cfg.get("activity_none_min_span_s", 0.0) or 0.0))
         self._activity_use_tensorrt = bool(
             plugin_cfg.get("activity_use_tensorrt", False))
+        self._shared_action_rpc = bool(
+            plugin_cfg.get("shared_action_rpc", False))
         self._activity_gpu_cadence = {
             "first_live_s": max(0.0, float(plugin_cfg.get("activity_gpu_first_live_s", 0.55) or 0.55)),
             "first_live_fallback_s": max(0.0, float(plugin_cfg.get("activity_gpu_first_live_fallback_s", 0.85) or 0.85)),
@@ -2268,6 +2270,8 @@ class PosePerceptionPlugin:
                 "activity_none_min_span_s", self._activity_none_min_span_s) or 0.0)),
             "activity_use_tensorrt": bool(icfg.get(
                 "activity_use_tensorrt", self._activity_use_tensorrt)),
+            "shared_action_rpc": bool(icfg.get(
+                "shared_action_rpc", self._shared_action_rpc)),
             "activity_gpu_cadence": dict(self._activity_gpu_cadence),
             "publish_gesture_events": bool(icfg.get(
                 "publish_gesture_events", self._publish_gesture_events)),
@@ -2389,7 +2393,7 @@ class PosePerceptionPlugin:
             min_score=merged["gesture_min_score"],
         )
 
-    def _classifier_for(self, merged: dict):
+    def _classifier_for(self, merged: dict, *, defer_cpu_load: bool = False):
         """Build the configured action backend.
 
         Falls back to `rules` when a temporal backend cannot be had — there is
@@ -2405,7 +2409,8 @@ class PosePerceptionPlugin:
         if merged.get("darvin_candidate"):
             from plugins.darvin_action import build_darvin_backend
             return build_darvin_backend(merged["darvin_candidate"], merged, thresholds,
-                                        session_cache=self._official_onnx_sessions)
+                                        session_cache=self._official_onnx_sessions,
+                                        defer_cpu_load=defer_cpu_load)
         if name == "rules":
             return build_backend("rules", thresholds=thresholds,
                                  action_window_s=merged["action_window_s"])
@@ -2418,8 +2423,8 @@ class PosePerceptionPlugin:
                 window_s=merged["action_window_s"],
                 min_score=merged["official_action_min_score"],
             )
-            skip_cpu_warmup = False
-            if merged.get("activity_mode") == "segment" and merged.get("activity_use_tensorrt", False):
+            skip_cpu_warmup = bool(defer_cpu_load)
+            if not skip_cpu_warmup and merged.get("activity_mode") == "segment" and merged.get("activity_use_tensorrt", False):
                 try:
                     from plugins.trt_action_cache import _GLOBAL_TRT_ACTION_MGR
                     manifest = backend.manifest or {}
@@ -2833,6 +2838,7 @@ class PosePerceptionPlugin:
             merged.get("darvin_candidate"),
             merged.get("official_action_manifest"),
             bool(merged.get("activity_use_tensorrt", False)),
+            bool(merged.get("shared_action_rpc", False)),
             merged.get("activity_score_calibration"),
             float(merged.get("activity_none_score_cap", 0.0) or 0.0),
             float(merged.get("activity_none_min_prob", 0.0) or 0.0),
@@ -2888,7 +2894,17 @@ class PosePerceptionPlugin:
                 return self._nodes[node_key]._status()
             merged = self._merged_config(node_key)
             sig = self._node_reuse_sig(input_topic, merged)
-            classifier = self._classifier_for(merged)
+            shared_action_rpc = (
+                self._model
+                if (
+                    merged.get("activity_mode") == "segment"
+                    and merged.get("shared_action_rpc", False)
+                    and hasattr(self._model, "infer_action")
+                    and hasattr(self._model, "register_action_spec")
+                )
+                else None
+            )
+            classifier = self._classifier_for(merged, defer_cpu_load=(shared_action_rpc is not None))
             segment_backend = None
             if (merged.get("activity_mode") == "segment"
                     and getattr(classifier, "uses_official_taxonomy", False)):
@@ -2898,6 +2914,7 @@ class PosePerceptionPlugin:
                     use_tensorrt=merged["activity_use_tensorrt"],
                     serialize_trt_loads=bool(self._plugin_cfg.get("serialize_engine_loads", True)),
                     onnx_session_cache=self._official_onnx_sessions,
+                    shared_rpc=shared_action_rpc,
                     none_min_prob=merged["activity_none_min_prob"],
                     none_max_alt_prob=merged["activity_none_max_alt_prob"],
                     none_min_alt_prob=merged["activity_none_min_alt_prob"],
@@ -2905,7 +2922,11 @@ class PosePerceptionPlugin:
                     score_calibration=merged["activity_score_calibration"],
                     none_score_cap=merged["activity_none_score_cap"],
                 )
-                if segment_backend.has_rgb and not segment_backend.is_gpu_accelerated:
+                if (
+                    segment_backend.has_rgb
+                    and not segment_backend.uses_shared_rpc
+                    and not segment_backend.is_gpu_accelerated
+                ):
                     segment_backend._ensure_rgb_engine()
             suffix = node_key.replace("/", "_").replace("-", "_").lstrip("_")
             node = _PoseNode(
@@ -3628,6 +3649,8 @@ class PosePerceptionPlugin:
             self._activity_none_min_span_s = max(0.0, float(cfg["activity_none_min_span_s"]))
         if "activity_use_tensorrt" in cfg:
             self._activity_use_tensorrt = bool(cfg["activity_use_tensorrt"])
+        if "shared_action_rpc" in cfg:
+            self._shared_action_rpc = bool(cfg["shared_action_rpc"])
         for key in _THRESHOLD_KEYS:
             if key in cfg:
                 self._plugin_cfg[key] = cfg[key]

@@ -64,7 +64,7 @@ def validate_native60(manifest):
         raise ActionBackendError("native60 artifact contract mismatch")
 
 
-def build_darvin_backend(name, merged, thresholds, *, session_cache=None):
+def build_darvin_backend(name, merged, thresholds, *, session_cache=None, defer_cpu_load=False):
     spec = candidate_spec(name)
     if merged["action_backend"] != spec["backend"]:
         raise ActionBackendError("Darvin candidate and action_backend disagree")
@@ -89,8 +89,8 @@ def build_darvin_backend(name, merged, thresholds, *, session_cache=None):
         with memory_stage(log, "official126.init"):
             backend = OfficialActionBackend(manifest_path=paths["artifact.json"],
                         window_s=merged["action_window_s"], min_score=merged["official_action_min_score"])
-            skip_cpu = False
-            if merged.get("activity_mode") == "segment" and merged.get("activity_use_tensorrt", False):
+            skip_cpu = bool(defer_cpu_load)
+            if not skip_cpu and merged.get("activity_mode") == "segment" and merged.get("activity_use_tensorrt", False):
                 try:
                     from plugins.trt_action_cache import _GLOBAL_TRT_ACTION_MGR
                     rgb_p = str(paths[rgb_spec["file"]]) if isinstance(rgb_spec, dict) and rgb_spec.get("file") in paths else ""
@@ -108,7 +108,8 @@ def build_darvin_backend(name, merged, thresholds, *, session_cache=None):
         backend = build_backend("hybrid", engine=engine, prenorm_mode="fix", thresholds=thresholds,
                     action_window_s=merged["action_window_s"], window_s=merged["action_window_s"],
                     min_score=merged["action_min_score"])
-    log.info("[pose/darvin] candidate=%s model_revision=%s engine_sha256=%s provider=CPUExecutionProvider",
-             name, spec["revision"], manifest["engine"]["sha256"])
+    provider = "SharedActionRPC" if (spec["backend"] == "official126" and defer_cpu_load) else "CPUExecutionProvider"
+    log.info("[pose/darvin] candidate=%s model_revision=%s engine_sha256=%s provider=%s",
+             name, spec["revision"], manifest["engine"]["sha256"], provider)
     log_process_memory(log, "action_model_ready")
     return backend

@@ -20,10 +20,12 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import gc
 import hashlib
 import json
 import logging
 import os
+from pathlib import Path
 import queue
 import socket
 import struct
@@ -38,8 +40,17 @@ log = logging.getLogger(__name__)
 _OP_HELLO = 1
 _OP_INFER_CANVAS = 2
 _OP_INFER_BLOB = 3
+_OP_REGISTER_ACTION = 4
+_OP_INFER_ACTION = 5
+_OP_INFER_RGB = 6
+_OP_ACTION_STATUS = 7
 _REQ_HDR = struct.Struct("<BIII")
 _STATUS_U32 = struct.Struct("<BI")
+_U32 = struct.Struct("<I")
+_FLAG_ACT_GPU = 1
+_FLAG_RGB_GPU = 2
+_FLAG_ALL_GPU = 4
+_FLAG_CALL_GPU = 1
 
 _DTYPE_TO_CODE = {
     np.dtype("float32"): 0,
@@ -116,6 +127,40 @@ def _decode_outputs(sock: socket.socket) -> list:
     return out
 
 
+def _encode_action_reply(logits: np.ndarray, flags: int) -> list:
+    arr = np.ascontiguousarray(logits, dtype=np.float32).reshape(-1)
+    raw = _as_uint8_view(arr)
+    return [_STATUS_U32.pack(0, int(flags)), _U32.pack(len(raw)), raw]
+
+
+def _decode_action_reply(sock: socket.socket) -> tuple:
+    status, flags = _STATUS_U32.unpack(_recv_exact(sock, _STATUS_U32.size))
+    if status != 0:
+        msg = bytes(_recv_exact(sock, flags)).decode("utf-8", errors="replace")
+        raise RuntimeError("shared action rpc error: %s" % msg)
+    nbytes = _U32.unpack(_recv_exact(sock, _U32.size))[0]
+    raw = _recv_exact(sock, nbytes)
+    logits = np.frombuffer(raw, dtype=np.float32).copy()
+    return logits, int(flags)
+
+
+def _action_spec_key(spec: dict) -> tuple:
+    return (
+        str(spec.get("action_onnx") or ""),
+        str(spec.get("action_sha") or ""),
+        str(spec.get("rgb_onnx") or ""),
+        str(spec.get("rgb_sha") or ""),
+        str(spec.get("taxonomy_hash") or ""),
+        str(spec.get("normalization") or "fix"),
+        tuple(int(x) for x in (spec.get("action_shape") or (1, 2, 100, 17, 3))),
+        int((spec.get("rgb_meta") or {}).get("crop_hw", 0) or 0),
+        int((spec.get("rgb_meta") or {}).get("n_person", 0) or 0),
+        int((spec.get("rgb_meta") or {}).get("n_hand", 0) or 0),
+        int((spec.get("rgb_meta") or {}).get("n_ctx", 0) or 0),
+        bool(spec.get("use_tensorrt", False)),
+    )
+
+
 class _GpuPoseServer:
     """Single-process TensorRT pose leader serving local + AF_UNIX clients."""
 
@@ -128,6 +173,7 @@ class _GpuPoseServer:
         session_factory: Callable,
         load_slot: Optional[Callable] = None,
         release_heap: bool = False,
+        action_trt_loader: Optional[Callable] = None,
     ):
         self._sock_path = sock_path
         self._lock_fd = lock_fd
@@ -144,6 +190,19 @@ class _GpuPoseServer:
         self._has_raw_engine = False
         self._output_names: list = []
         self._metadata: dict = {}
+        self._action_trt_loader = action_trt_loader
+        self._action_lock = threading.Lock()
+        self._action_spec: Optional[dict] = None
+        self._action_key: Optional[tuple] = None
+        self._action_gen = 0
+        self._trt_action_ready = False
+        self._trt_rgb_ready = False
+        self._action_build_thread: Optional[threading.Thread] = None
+        self._cpu_action_lock = threading.Lock()
+        self._cpu_action_engine = None
+        self._cpu_action_key: Optional[tuple] = None
+        self._cpu_rgb_engine = None
+        self._cpu_rgb_key: Optional[tuple] = None
 
         self._gpu_thread = threading.Thread(
             target=self._gpu_loop,
@@ -224,28 +283,95 @@ class _GpuPoseServer:
             return
         self._ready.set()
 
+        trt_action = None
+        trt_rgb = None
         try:
             while True:
                 item = self._queue.get()
                 if item is None:
                     break
-                payload, is_blob, evt, box = item
+                op, payload, evt, box = item
                 try:
-                    if is_blob:
+                    if op == "pose_blob":
                         box["outputs"] = session._engine.infer(payload)
-                    else:
+                    elif op == "pose_canvas":
                         outs, _ = session.infer(payload)
                         box["outputs"] = outs
+                    elif op == "load_trt_action":
+                        if trt_action is not None:
+                            try:
+                                trt_action.close()
+                            except Exception:
+                                pass
+                            trt_action = None
+                        eng = payload()
+                        trt_action = eng
+                        box["ok"] = True
+                    elif op == "load_trt_rgb":
+                        if trt_rgb is not None:
+                            try:
+                                trt_rgb.close()
+                            except Exception:
+                                pass
+                            trt_rgb = None
+                        eng = payload()
+                        trt_rgb = eng
+                        box["ok"] = True
+                    elif op == "infer_trt_action":
+                        if trt_action is None:
+                            raise RuntimeError("trt action engine not loaded")
+                        try:
+                            out = trt_action.infer(payload)
+                            arr = np.asarray(out[0] if isinstance(out, (list, tuple)) else out, dtype=np.float32).reshape(-1)
+                            if arr.size != 126 or not np.isfinite(arr).all():
+                                raise RuntimeError("invalid trt action logits")
+                            box["outputs"] = arr
+                        except BaseException:
+                            try:
+                                trt_action.close()
+                            except Exception:
+                                pass
+                            trt_action = None
+                            self._trt_action_ready = False
+                            raise
+                    elif op == "infer_trt_rgb":
+                        if trt_rgb is None:
+                            raise RuntimeError("trt rgb engine not loaded")
+                        try:
+                            out = trt_rgb.infer(payload)
+                            arr = np.asarray(out[0] if isinstance(out, (list, tuple)) else out, dtype=np.float32).reshape(-1)
+                            if arr.size != 126 or not np.isfinite(arr).all():
+                                raise RuntimeError("invalid trt rgb logits")
+                            box["outputs"] = arr
+                        except BaseException:
+                            try:
+                                trt_rgb.close()
+                            except Exception:
+                                pass
+                            trt_rgb = None
+                            self._trt_rgb_ready = False
+                            raise
+                    elif op == "drop_trt_all":
+                        for eng in (trt_action, trt_rgb):
+                            if eng is not None:
+                                try:
+                                    eng.close()
+                                except Exception:
+                                    pass
+                        trt_action = None
+                        trt_rgb = None
+                        box["ok"] = True
                 except BaseException as exc:
                     box["error"] = exc
                 finally:
                     evt.set()
         finally:
-            if session is not None and hasattr(session, "close"):
-                try:
-                    session.close()
-                except Exception:
-                    log.debug("[pose/shared] session close error", exc_info=True)
+            for eng in (trt_action, trt_rgb, session):
+                if eng is not None and hasattr(eng, "close"):
+                    try:
+                        eng.close()
+                    except Exception:
+                        log.debug("[pose/shared] engine close error", exc_info=True)
 
 
     @property
@@ -269,35 +395,273 @@ class _GpuPoseServer:
                 return []
         return list(names) if isinstance(names, (list, tuple)) else []
 
-    def _infer_blob(self, blob: np.ndarray) -> list:
+    def _gpu_call(self, op: str, payload):
         if self._closed:
             raise RuntimeError("shared pose server is closed")
         evt = threading.Event()
         box: dict = {}
-        self._queue.put((blob, True, evt, box))
+        self._queue.put((op, payload, evt, box))
         evt.wait()
         if "error" in box:
             raise box["error"]
-        return box["outputs"]
+        return box.get("outputs")
+
+    def _infer_blob(self, blob: np.ndarray) -> list:
+        return self._gpu_call("pose_blob", blob)
 
     def _infer_canvas(self, canvas: np.ndarray) -> list:
-        if self._closed:
-            raise RuntimeError("shared pose server is closed")
         if self._has_raw_engine:
             from plugins.vision_runtime import to_blob
             return self._infer_blob(to_blob(canvas, self._input_dtype))
-        evt = threading.Event()
-        box: dict = {}
-        self._queue.put((canvas, False, evt, box))
-        evt.wait()
-        if "error" in box:
-            raise box["error"]
-        return box["outputs"]
+        return self._gpu_call("pose_canvas", canvas)
 
     def infer(self, frame: np.ndarray) -> tuple:
         from plugins.vision_runtime import letterbox
         canvas, meta = letterbox(frame, self._in_w, self._in_h)
         return self._infer_canvas(canvas), meta
+
+    def action_status_flags(self) -> int:
+        spec = self._action_spec
+        if spec is None:
+            return 0
+        has_rgb = bool(spec.get("rgb_onnx"))
+        act_ok = bool(self._trt_action_ready)
+        rgb_ok = bool(self._trt_rgb_ready) if has_rgb else True
+        flags = 0
+        if act_ok:
+            flags |= _FLAG_ACT_GPU
+        if has_rgb and rgb_ok:
+            flags |= _FLAG_RGB_GPU
+        if act_ok and rgb_ok:
+            flags |= _FLAG_ALL_GPU
+        return flags
+
+    def is_action_gpu_ready(self) -> bool:
+        return bool(self.action_status_flags() & _FLAG_ALL_GPU)
+
+    def _drop_cpu_action(self) -> None:
+        with self._cpu_action_lock:
+            self._cpu_action_engine = None
+            self._cpu_action_key = None
+        gc.collect()
+        try:
+            from utils.runtime_profile import release_idle_heap
+            release_idle_heap()
+        except Exception:
+            pass
+
+    def _drop_cpu_rgb(self) -> None:
+        with self._cpu_action_lock:
+            self._cpu_rgb_engine = None
+            self._cpu_rgb_key = None
+        gc.collect()
+        try:
+            from utils.runtime_profile import release_idle_heap
+            release_idle_heap()
+        except Exception:
+            pass
+
+    def register_action_spec(self, spec: dict) -> int:
+        if not isinstance(spec, dict) or not spec.get("action_onnx"):
+            raise ValueError("invalid action spec")
+        norm_spec = dict(spec)
+        key = _action_spec_key(norm_spec)
+        start_thread = None
+        drop_old_trt = False
+        with self._action_lock:
+            if self._action_key == key:
+                return self.action_status_flags()
+            if self._action_key is not None:
+                drop_old_trt = True
+            self._action_gen += 1
+            gen = self._action_gen
+            self._action_spec = norm_spec
+            self._action_key = key
+            self._trt_action_ready = False
+            self._trt_rgb_ready = False
+            if norm_spec.get("use_tensorrt", False) and not self._closed:
+                start_thread = threading.Thread(
+                    target=self._action_build_worker,
+                    args=(norm_spec, key, gen),
+                    name="shared_action_trt_build",
+                    daemon=True,
+                )
+                self._action_build_thread = start_thread
+        if drop_old_trt:
+            self._drop_cpu_action()
+            self._drop_cpu_rgb()
+            try:
+                self._gpu_call("drop_trt_all", None)
+            except Exception:
+                pass
+        if start_thread is not None:
+            start_thread.start()
+        return self.action_status_flags()
+
+    def _load_one_trt_role(self, role: str, spec: dict, key: tuple, gen: int, deadline: float) -> str:
+        if self._closed or self._action_gen != gen or self._action_key != key:
+            return "stale"
+        action_shape = tuple(int(x) for x in (spec.get("action_shape") or (1, 2, 100, 17, 3)))
+        rgb_meta = spec.get("rgb_meta") or {}
+        n_views = int(rgb_meta.get("n_person", 3)) + int(rgb_meta.get("n_hand", 3)) + int(rgb_meta.get("n_ctx", 2))
+        crop_hw = int(rgb_meta.get("crop_hw", 160))
+        shape = action_shape if role == "action126" else (1, n_views, 3, crop_hw, crop_hw)
+        load_op = "load_trt_action" if role == "action126" else "load_trt_rgb"
+
+        if self._action_trt_loader is not None:
+            def _make_custom():
+                eng = self._action_trt_loader(role, spec)
+                chk = eng.infer(np.zeros(shape, dtype=np.float32))
+                arr = np.asarray(chk[0] if isinstance(chk, (list, tuple)) else chk, dtype=np.float32).reshape(-1)
+                if arr.size != 126 or not np.isfinite(arr).all():
+                    eng.close()
+                    raise RuntimeError("custom trt %s failed sanity check" % role)
+                return eng
+            self._gpu_call(load_op, _make_custom)
+            return "ok"
+
+        from plugins.trt_action_cache import (
+            LOAD_MIN_AVAIL_MIB,
+            _GLOBAL_TRT_ACTION_MGR,
+            engine_cache_paths,
+            read_verified_plan_bytes,
+            trt_runtime_available,
+        )
+        from utils.runtime_profile import PoseEngineAdmissionError, pose_engine_load_slot, release_idle_heap
+        from utils.tensorrt_runtime import TensorRTEngine
+
+        trt_ver = trt_runtime_available()
+        if not trt_ver:
+            return "unavailable"
+        onnx_p = Path(spec["action_onnx"] if role == "action126" else spec["rgb_onnx"])
+        onnx_sha = str(spec["action_sha"] if role == "action126" else spec["rgb_sha"])
+        eng_p, fail_p, lock_p = engine_cache_paths(role, onnx_sha, trt_ver)
+        item = {
+            "role": role, "onnx_path": onnx_p, "onnx_sha": onnx_sha,
+            "taxonomy_hash": str(spec["taxonomy_hash"]),
+            "normalization": str(spec.get("normalization", "fix")),
+            "shape": shape, "engine_p": eng_p, "failed_p": fail_p, "lock_p": lock_p,
+            "prefer_fp16": (role != "action126"),
+        }
+        st = _GLOBAL_TRT_ACTION_MGR._ensure_plan_on_shm(item, trt_ver=trt_ver, serialize_loads=True, deadline=deadline)
+        if st != "ok":
+            return st
+        if self._closed or self._action_gen != gen or self._action_key != key:
+            return "stale"
+        rem = deadline - time.monotonic()
+        if rem <= 5.0:
+            return "transient"
+        try:
+            with pose_engine_load_slot(log, True, min_available_mib=LOAD_MIN_AVAIL_MIB, deadline_s=min(rem - 2.0, 30.0)):
+                plan_bytes = read_verified_plan_bytes(eng_p, onnx_sha, trt_ver)
+                if plan_bytes is None:
+                    raise RuntimeError("cached %s plan failed receipt verification" % role)
+                def _make_trt():
+                    eng = TensorRTEngine(str(eng_p), serialized_bytes=plan_bytes, share_device_scratch=True)
+                    chk = eng.infer(np.zeros(shape, dtype=np.float32))
+                    arr = np.asarray(chk[0] if isinstance(chk, (list, tuple)) else chk, dtype=np.float32).reshape(-1)
+                    if arr.size != 126 or not np.isfinite(arr).all():
+                        eng.close()
+                        raise RuntimeError("deserialized %s TRT engine failed sanity check" % role)
+                    return eng
+                self._gpu_call(load_op, _make_trt)
+                del plan_bytes
+                gc.collect()
+                release_idle_heap()
+            return "ok"
+        except PoseEngineAdmissionError as exc:
+            log.warning("[pose/shared] %s TRT load admission refused: %s", role, exc)
+            return "transient"
+
+    def _action_build_worker(self, spec: dict, key: tuple, gen: int) -> None:
+        roles = ["action126"] + (["rgb126"] if spec.get("rgb_onnx") else [])
+        for attempt in range(3):
+            if self._closed or self._action_gen != gen or self._action_key != key:
+                return
+            deadline = time.monotonic() + 240.0
+            need_retry = False
+            for role in roles:
+                already = self._trt_action_ready if role == "action126" else self._trt_rgb_ready
+                if already:
+                    continue
+                try:
+                    st = self._load_one_trt_role(role, spec, key, gen, deadline)
+                except Exception as exc:
+                    log.warning("[pose/shared] %s TRT promotion failed; leader stays on CPU ORT: %s", role, exc)
+                    st = "failed"
+                if st == "ok":
+                    with self._action_lock:
+                        if self._action_gen != gen or self._action_key != key:
+                            return
+                        if role == "action126":
+                            self._trt_action_ready = True
+                        else:
+                            self._trt_rgb_ready = True
+                    if role == "action126":
+                        self._drop_cpu_action()
+                    else:
+                        self._drop_cpu_rgb()
+                    log.info("[pose/shared] leader promoted %s to GPU TensorRT (all_gpu=%s)", role, self.is_action_gpu_ready())
+                elif st == "transient":
+                    need_retry = True
+                elif st in ("stale", "unavailable", "unreaped"):
+                    return
+            if not need_retry or self.is_action_gpu_ready():
+                return
+            for _ in range(20):
+                if self._closed or self._action_gen != gen:
+                    return
+                time.sleep(1.0)
+
+    def _infer_action_cpu(self, blob: np.ndarray) -> np.ndarray:
+        spec = self._action_spec
+        if spec is None:
+            raise RuntimeError("no action spec registered on leader")
+        key = (spec["action_onnx"], spec.get("action_sha", ""), spec["taxonomy_hash"], spec.get("normalization", "fix"))
+        with self._cpu_action_lock:
+            if self._cpu_action_engine is None or self._cpu_action_key != key:
+                from plugins.official_action import _OnnxEngine
+                self._cpu_action_engine = _OnnxEngine(Path(spec["action_onnx"]), spec["taxonomy_hash"], spec.get("normalization", "fix"))
+                self._cpu_action_key = key
+            out = self._cpu_action_engine.infer(blob)
+        arr = np.asarray(out[0] if isinstance(out, (list, tuple)) else out, dtype=np.float32).reshape(-1)
+        if arr.size != 126 or not np.isfinite(arr).all():
+            raise RuntimeError("leader CPU action returned invalid logits")
+        return arr
+
+    def _infer_rgb_cpu(self, rgb_tensor: np.ndarray) -> np.ndarray:
+        spec = self._action_spec
+        if spec is None or not spec.get("rgb_onnx"):
+            raise RuntimeError("no rgb spec registered on leader")
+        key = (spec["rgb_onnx"], spec.get("rgb_sha", ""), spec["taxonomy_hash"])
+        with self._cpu_action_lock:
+            if self._cpu_rgb_engine is None or self._cpu_rgb_key != key:
+                from plugins.official_segment import _RgbOnnxEngine
+                self._cpu_rgb_engine = _RgbOnnxEngine(Path(spec["rgb_onnx"]), spec["taxonomy_hash"])
+                self._cpu_rgb_key = key
+            arr = self._cpu_rgb_engine.infer_logits(rgb_tensor)
+        arr = np.asarray(arr, dtype=np.float32).reshape(-1)
+        if arr.size != 126 or not np.isfinite(arr).all():
+            raise RuntimeError("leader CPU rgb returned invalid logits")
+        return arr
+
+    def infer_action(self, blob: np.ndarray) -> tuple:
+        arr = np.ascontiguousarray(blob, dtype=np.float32)
+        if self._trt_action_ready:
+            try:
+                return self._gpu_call("infer_trt_action", arr), "tensorrt_gpu"
+            except Exception as exc:
+                log.warning("[pose/shared] leader TRT action infer failed; falling back to CPU ORT: %s", exc)
+        return self._infer_action_cpu(arr), "onnx_cpu"
+
+    def infer_rgb(self, rgb_tensor: np.ndarray) -> tuple:
+        arr = np.ascontiguousarray(rgb_tensor, dtype=np.float32)
+        if self._trt_rgb_ready:
+            try:
+                return self._gpu_call("infer_trt_rgb", arr), "tensorrt_gpu"
+            except Exception as exc:
+                log.warning("[pose/shared] leader TRT rgb infer failed; falling back to CPU ORT: %s", exc)
+        return self._infer_rgb_cpu(arr), "onnx_cpu"
 
     def _accept_loop(self) -> None:
         while not self._closed:
@@ -352,6 +716,50 @@ class _GpuPoseServer:
                         err_b = str(exc).encode("utf-8", errors="replace")
                         conn.sendall(_STATUS_U32.pack(1, len(err_b)))
                         conn.sendall(err_b)
+                elif op == _OP_REGISTER_ACTION:
+                    raw = _recv_exact(conn, plen)
+                    try:
+                        spec = json.loads(bytes(raw).decode("utf-8"))
+                        flags = self.register_action_spec(spec)
+                        conn.sendall(_STATUS_U32.pack(0, flags))
+                    except Exception as exc:
+                        err_b = str(exc).encode("utf-8", errors="replace")
+                        conn.sendall(_STATUS_U32.pack(1, len(err_b)))
+                        conn.sendall(err_b)
+                elif op == _OP_INFER_ACTION:
+                    raw = _recv_exact(conn, plen)
+                    try:
+                        expected = int(arg1) * int(arg2) * 17 * 3 * 4
+                        if plen != expected:
+                            raise ValueError("action blob mismatch %d != %d" % (plen, expected))
+                        blob = np.frombuffer(raw, dtype=np.float32).reshape((1, int(arg1), int(arg2), 17, 3))
+                        logits, rt = self.infer_action(blob)
+                        flags = (self.action_status_flags() & ~_FLAG_CALL_GPU) | (_FLAG_CALL_GPU if rt == "tensorrt_gpu" else 0)
+                        for part in _encode_action_reply(logits, flags):
+                            conn.sendall(part)
+                    except Exception as exc:
+                        err_b = str(exc).encode("utf-8", errors="replace")
+                        conn.sendall(_STATUS_U32.pack(1, len(err_b)))
+                        conn.sendall(err_b)
+                elif op == _OP_INFER_RGB:
+                    raw = _recv_exact(conn, plen)
+                    try:
+                        expected = int(arg1) * 3 * int(arg2) * int(arg2) * 4
+                        if plen != expected:
+                            raise ValueError("rgb tensor mismatch %d != %d" % (plen, expected))
+                        rgb_t = np.frombuffer(raw, dtype=np.float32).reshape((1, int(arg1), 3, int(arg2), int(arg2)))
+                        logits, rt = self.infer_rgb(rgb_t)
+                        flags = (self.action_status_flags() & ~_FLAG_CALL_GPU) | (_FLAG_CALL_GPU if rt == "tensorrt_gpu" else 0)
+                        for part in _encode_action_reply(logits, flags):
+                            conn.sendall(part)
+                    except Exception as exc:
+                        err_b = str(exc).encode("utf-8", errors="replace")
+                        conn.sendall(_STATUS_U32.pack(1, len(err_b)))
+                        conn.sendall(err_b)
+                elif op == _OP_ACTION_STATUS:
+                    if plen:
+                        _recv_exact(conn, plen)
+                    conn.sendall(_STATUS_U32.pack(0, self.action_status_flags()))
                 else:
                     err_b = ("unknown op %d" % op).encode("utf-8")
                     conn.sendall(_STATUS_U32.pack(1, len(err_b)))
@@ -408,6 +816,8 @@ class _GpuPoseServer:
             pass
         if self._gpu_thread.is_alive():
             self._gpu_thread.join(timeout=5.0)
+        self._drop_cpu_action()
+        self._drop_cpu_rgb()
         self._release_lock()
 
 
@@ -448,9 +858,14 @@ class _RemoteSharedPoseClient:
         load_slot: Optional[Callable] = None,
         release_heap: bool = False,
         rpc_timeout_s: float = 15.0,
+        action_rpc_timeout_s: float = 45.0,
+        action_trt_loader: Optional[Callable] = None,
     ):
         self._lock = threading.Lock()
+        self._action_lock = threading.Lock()
+        self._promote_lock = threading.Lock()
         self._sock: Optional[socket.socket] = sock
+        self._action_sock: Optional[socket.socket] = None
         self._in_w = int(info["in_w"])
         self._in_h = int(info["in_h"])
         self._input_dtype = np.dtype(info.get("input_dtype", "float32"))
@@ -464,6 +879,11 @@ class _RemoteSharedPoseClient:
         self._load_slot = load_slot
         self._release_heap = release_heap
         self._rpc_timeout_s = float(rpc_timeout_s)
+        self._action_rpc_timeout_s = float(action_rpc_timeout_s)
+        self._action_trt_loader = action_trt_loader
+        self._action_spec: Optional[dict] = None
+        self._action_flags = 0
+        self._last_status_poll_mono = 0.0
         self._promoted: Optional[_GpuPoseServer] = None
         self._closed = False
         log.info(
@@ -501,28 +921,94 @@ class _RemoteSharedPoseClient:
             except OSError:
                 pass
 
+    def _drop_action_sock_locked(self) -> None:
+        s = self._action_sock
+        self._action_sock = None
+        self._action_flags = 0
+        if s is not None:
+            try:
+                s.close()
+            except OSError:
+                pass
+
+    def _adopt_promoted_locked(self, handle: _GpuPoseServer) -> None:
+        self._promoted = handle
+        self.role = "leader"
+        self._in_w, self._in_h = handle.input_size
+        if self._action_spec is not None:
+            try:
+                self._action_flags = handle.register_action_spec(self._action_spec)
+            except Exception as exc:
+                log.warning("[pose/shared] promoted leader failed to re-register action spec: %s", exc)
+        log.warning("[pose/shared] client promoted to leader after peer disconnect")
+
     def _reconnect_or_promote_locked(self) -> None:
         self._drop_sock_locked()
-        handle = open_shared_pose_session(
-            self._engine_path,
-            session_factory=self._session_factory,
-            load_slot=self._load_slot,
-            release_heap=self._release_heap,
-            timeout_s=30.0,
-            shm_dir=os.path.dirname(self._sock_path),
-            rpc_timeout_s=self._rpc_timeout_s,
-        )
-        if isinstance(handle, _GpuPoseServer):
-            self._promoted = handle
-            self.role = "leader"
-            self._in_w, self._in_h = handle.input_size
-            log.warning("[pose/shared] client promoted to leader after peer disconnect")
-        else:
-            self._sock = handle._sock
-            handle._sock = None
-            self._in_w, self._in_h = handle.input_size
-            self._input_dtype = handle._input_dtype
-            self._has_raw_engine = handle._has_raw_engine
+        with self._promote_lock:
+            if self._promoted is not None:
+                return
+            handle = open_shared_pose_session(
+                self._engine_path,
+                session_factory=self._session_factory,
+                load_slot=self._load_slot,
+                release_heap=self._release_heap,
+                timeout_s=30.0,
+                shm_dir=os.path.dirname(self._sock_path),
+                rpc_timeout_s=self._rpc_timeout_s,
+                action_rpc_timeout_s=self._action_rpc_timeout_s,
+                action_trt_loader=self._action_trt_loader,
+            )
+            if isinstance(handle, _GpuPoseServer):
+                self._adopt_promoted_locked(handle)
+            else:
+                self._sock = handle._sock
+                handle._sock = None
+                self._in_w, self._in_h = handle.input_size
+                self._input_dtype = handle._input_dtype
+                self._has_raw_engine = handle._has_raw_engine
+
+    def _send_register_on_sock(self, sock: socket.socket, spec: dict) -> int:
+        body = json.dumps(spec).encode("utf-8")
+        sock.settimeout(self._action_rpc_timeout_s)
+        sock.sendall(_REQ_HDR.pack(_OP_REGISTER_ACTION, 0, 0, len(body)))
+        sock.sendall(body)
+        status, flags = _STATUS_U32.unpack(_recv_exact(sock, _STATUS_U32.size))
+        if status != 0:
+            msg = bytes(_recv_exact(sock, flags)).decode("utf-8", errors="replace")
+            raise RuntimeError("shared action register failed: %s" % msg)
+        return int(flags)
+
+    def _ensure_action_sock_locked(self) -> Optional[socket.socket]:
+        if self._promoted is not None:
+            return None
+        if self._action_sock is not None:
+            return self._action_sock
+        with self._promote_lock:
+            if self._promoted is not None:
+                return None
+            try:
+                sock, _ = _connect_and_hello(self._sock_path, timeout_s=5.0)
+            except OSError:
+                handle = open_shared_pose_session(
+                    self._engine_path,
+                    session_factory=self._session_factory,
+                    load_slot=self._load_slot,
+                    release_heap=self._release_heap,
+                    timeout_s=30.0,
+                    shm_dir=os.path.dirname(self._sock_path),
+                    rpc_timeout_s=self._rpc_timeout_s,
+                    action_rpc_timeout_s=self._action_rpc_timeout_s,
+                    action_trt_loader=self._action_trt_loader,
+                )
+                if isinstance(handle, _GpuPoseServer):
+                    self._adopt_promoted_locked(handle)
+                    return None
+                sock = handle._sock
+                handle._sock = None
+            if self._action_spec is not None:
+                self._action_flags = self._send_register_on_sock(sock, self._action_spec)
+            self._action_sock = sock
+            return sock
 
     def infer(self, frame: np.ndarray) -> tuple:
         from plugins.vision_runtime import letterbox, to_blob
@@ -562,10 +1048,113 @@ class _RemoteSharedPoseClient:
                         self._reconnect_or_promote_locked()
             raise RuntimeError("shared pose rpc failed after retries: %s" % last_err)
 
+    def register_action_spec(self, spec: dict) -> int:
+        with self._action_lock:
+            if self._closed:
+                raise RuntimeError("shared pose client is closed")
+            self._action_spec = dict(spec)
+            if self._promoted is not None:
+                self._action_flags = self._promoted.register_action_spec(self._action_spec)
+                return self._action_flags
+            last_err: Optional[Exception] = None
+            for attempt in range(3):
+                try:
+                    sock = self._ensure_action_sock_locked()
+                    if self._promoted is not None:
+                        self._action_flags = self._promoted.register_action_spec(self._action_spec)
+                        return self._action_flags
+                    self._action_flags = self._send_register_on_sock(sock, self._action_spec)
+                    self._last_status_poll_mono = time.monotonic()
+                    return self._action_flags
+                except (OSError, EOFError) as exc:
+                    last_err = exc
+                    self._drop_action_sock_locked()
+            raise RuntimeError("shared action register failed after retries: %s" % last_err)
+
+    def is_action_gpu_ready(self) -> bool:
+        if self._promoted is not None:
+            return self._promoted.is_action_gpu_ready()
+        if self._action_flags & _FLAG_ALL_GPU:
+            return True
+        now = time.monotonic()
+        if (now - self._last_status_poll_mono) < 1.5 or self._closed:
+            return False
+        if not self._action_lock.acquire(blocking=False):
+            return bool(self._action_flags & _FLAG_ALL_GPU)
+        try:
+            self._last_status_poll_mono = now
+            if self._promoted is not None:
+                return self._promoted.is_action_gpu_ready()
+            sock = self._action_sock
+            if sock is None:
+                return bool(self._action_flags & _FLAG_ALL_GPU)
+            sock.settimeout(2.0)
+            sock.sendall(_REQ_HDR.pack(_OP_ACTION_STATUS, 0, 0, 0))
+            status, flags = _STATUS_U32.unpack(_recv_exact(sock, _STATUS_U32.size))
+            if status == 0:
+                self._action_flags = int(flags)
+        except (OSError, EOFError):
+            self._drop_action_sock_locked()
+        finally:
+            self._action_lock.release()
+        return bool(self._action_flags & _FLAG_ALL_GPU)
+
+    def _call_action_tensor(self, op: int, arg1: int, arg2: int, tensor: np.ndarray) -> tuple:
+        arr = np.ascontiguousarray(tensor, dtype=np.float32)
+        raw = _as_uint8_view(arr)
+        hdr = _REQ_HDR.pack(op, int(arg1), int(arg2), len(raw))
+        with self._action_lock:
+            if self._closed:
+                raise RuntimeError("shared pose client is closed")
+            last_err: Optional[Exception] = None
+            for attempt in range(3):
+                if self._promoted is not None:
+                    return (
+                        self._promoted.infer_action(arr)
+                        if op == _OP_INFER_ACTION
+                        else self._promoted.infer_rgb(arr)
+                    )
+                try:
+                    sock = self._ensure_action_sock_locked()
+                    if self._promoted is not None:
+                        return (
+                            self._promoted.infer_action(arr)
+                            if op == _OP_INFER_ACTION
+                            else self._promoted.infer_rgb(arr)
+                        )
+                    sock.settimeout(self._action_rpc_timeout_s)
+                    sock.sendall(hdr)
+                    sock.sendall(raw)
+                    logits, flags = _decode_action_reply(sock)
+                    self._action_flags = flags
+                    self._last_status_poll_mono = time.monotonic()
+                    rt = "tensorrt_gpu" if (flags & _FLAG_CALL_GPU) else "onnx_cpu"
+                    return logits, rt
+                except (OSError, EOFError) as exc:
+                    last_err = exc
+                    log.warning("[pose/shared] action rpc error (attempt %d/3): %s", attempt + 1, exc)
+                    self._drop_action_sock_locked()
+            raise RuntimeError("shared action rpc failed after retries: %s" % last_err)
+
+    def infer_action(self, blob: np.ndarray) -> tuple:
+        arr = np.ascontiguousarray(blob, dtype=np.float32)
+        if arr.ndim != 5 or arr.shape[0] != 1 or arr.shape[3:] != (17, 3):
+            raise ValueError("unexpected action blob shape %r" % (arr.shape,))
+        return self._call_action_tensor(_OP_INFER_ACTION, arr.shape[1], arr.shape[2], arr)
+
+    def infer_rgb(self, rgb_tensor: np.ndarray) -> tuple:
+        arr = np.ascontiguousarray(rgb_tensor, dtype=np.float32)
+        if arr.ndim != 5 or arr.shape[0] != 1 or arr.shape[2] != 3 or arr.shape[3] != arr.shape[4]:
+            raise ValueError("unexpected rgb tensor shape %r" % (arr.shape,))
+        return self._call_action_tensor(_OP_INFER_RGB, arr.shape[1], arr.shape[3], arr)
+
     def close(self) -> None:
         with self._lock:
             self._closed = True
             self._drop_sock_locked()
+        with self._action_lock:
+            self._drop_action_sock_locked()
+        with self._promote_lock:
             if self._promoted is not None:
                 self._promoted.close()
                 self._promoted = None
@@ -580,6 +1169,8 @@ def open_shared_pose_session(
     timeout_s: float = 180.0,
     shm_dir: str = "/dev/shm",
     rpc_timeout_s: float = 15.0,
+    action_rpc_timeout_s: float = 45.0,
+    action_trt_loader: Optional[Callable] = None,
 ):
     """Elect one GPU leader across containers sharing `shm_dir`; others join as clients."""
     os.makedirs(shm_dir, exist_ok=True)
@@ -602,7 +1193,8 @@ def open_shared_pose_session(
 
         if acquired:
             return _GpuPoseServer(
-                sock_path, fd, session_factory, load_slot=load_slot, release_heap=release_heap
+                sock_path, fd, session_factory, load_slot=load_slot, release_heap=release_heap,
+                action_trt_loader=action_trt_loader,
             )
 
         # Another container holds the leader lock; connect as a zero-CUDA client.
@@ -617,6 +1209,8 @@ def open_shared_pose_session(
                 load_slot=load_slot,
                 release_heap=release_heap,
                 rpc_timeout_s=rpc_timeout_s,
+                action_rpc_timeout_s=action_rpc_timeout_s,
+                action_trt_loader=action_trt_loader,
             )
         except OSError:
             if time.monotonic() >= deadline:

@@ -273,6 +273,10 @@ plugins:
     # leader loads yolo26s-pose.engine once (~1.6 GiB JP5 / ~0.3 GiB JP6); the other nine
     # workers run zero-CUDA clients (~120 MiB each), enabling 10/10 JP5 survival and ~20 FPS JP6.
     shared_pose_rpc: true
+    # Route official126 action + RGB inference over the SAME leader GPU RPC so ONLY container 0
+    # compiles & runs 1 shared action126.engine (FP32) + 1 shared rgb126.engine (FP16) on GPU
+    # (~10 ms/flush vs ~4,500 ms CPU ORT, saving ~1.8 GiB RAM across containers 1..9 on JP5/JP6).
+    shared_action_rpc: true
     # Keep each stopped per-topic rclpy.Node parked and reuse it across consecutive clips on
     # the same topic (resetting all tracker/segment state), avoiding 600+ FastDDS destroy_node()
     # cycles that trigger SIGSEGV (exit 139) on ROS2 Humble JP6 and saving ~1s/clip reconnect.
@@ -320,9 +324,10 @@ plugins:
     activity_none_max_alt_prob: 0.08
     activity_none_min_alt_prob: 0.05
     activity_none_min_span_s: 1.40
-    # Disabled for 10-worker JP6 CPU stability: runtime trtexec builds hit OOM/deadline (0/10
-    # promoted in v12 JP6 logs) and stole CPU/RAM from live clips.
-    activity_use_tensorrt: false
+    # Single-leader GPU TensorRT promotion (paired with shared_action_rpc: true): ONLY container 0
+    # builds & deserializes 1 shared action126.engine (FP32) + 1 shared rgb126.engine (FP16) in
+    # /dev/shm on its single GPU thread, cutting flush time ~4,500 ms -> ~10 ms across all 10 pods.
+    activity_use_tensorrt: true
     activity_gpu_first_live_s: 0.55
     activity_gpu_first_live_fallback_s: 0.85
     activity_gpu_max_unflushed_s: 0.95

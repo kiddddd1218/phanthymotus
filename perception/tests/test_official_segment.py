@@ -2338,12 +2338,13 @@ class OfficialSegmentTests(unittest.TestCase):
 
         cfg_yaml = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.yaml").read_text())["plugins"]["pose"]
         self.assertTrue(cfg_yaml["shared_pose_rpc"])
+        self.assertTrue(cfg_yaml["shared_action_rpc"])
         self.assertEqual(cfg_yaml["activity_score_calibration"], "evidence_rank")
         self.assertGreaterEqual(cfg_yaml["activity_segment_pause_s"], 0.25)
         self.assertTrue(cfg_yaml["activity_suppress_live_none"])
         self.assertEqual(cfg_yaml["activity_none_score_cap"], 0.12)
         self.assertFalse(cfg_yaml["activity_cpu_first_live_ske"])
-        self.assertFalse(cfg_yaml["activity_use_tensorrt"])
+        self.assertTrue(cfg_yaml["activity_use_tensorrt"])
         self.assertEqual(cfg_yaml["max_stream_fps"], 20)
 
 

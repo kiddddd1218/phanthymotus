@@ -1081,6 +1081,7 @@ class OfficialSegmentMultimodalBackend:
         use_tensorrt: bool = False,
         serialize_trt_loads: bool = True,
         onnx_session_cache=None,
+        shared_rpc=None,
         none_min_prob: float = 0.0,
         none_max_alt_prob: float = 1.0,
         none_min_alt_prob: float = 0.0,
@@ -1127,6 +1128,18 @@ class OfficialSegmentMultimodalBackend:
         self._serialize_trt_loads = bool(serialize_trt_loads)
         self._trt_mgr = None
         self._trt_key = None
+        self._shared_rpc = (
+            shared_rpc
+            if (
+                shared_rpc is not None
+                and hasattr(shared_rpc, "register_action_spec")
+                and hasattr(shared_rpc, "infer_action")
+                and not self._rgb_engine_injected
+                and not getattr(action_backend, "_engine_injected", False)
+            )
+            else None
+        )
+        self._shared_rgb_meta: Optional[dict] = None
 
         manifest = getattr(action_backend, "manifest", {}) or {}
         self._rgb_spec = manifest.get("rgb_engine")
@@ -1175,8 +1188,62 @@ class OfficialSegmentMultimodalBackend:
         else:
             self._rgb_path = None
 
-        if self._use_tensorrt:
+        if self._shared_rpc is not None:
+            self._register_shared_action_rpc()
+        elif self._use_tensorrt:
             self._maybe_start_trt_promotion()
+
+    def _resolve_rgb_meta(self) -> dict:
+        if self._rgb_spec is None:
+            return {}
+        onnx_meta = _read_onnx_metadata_props(self._rgb_path) if self._rgb_path is not None else {}
+        views = self._rgb_spec.get("views")
+        if all(k in onnx_meta for k in ("n_person", "n_hand", "n_ctx")):
+            n_p, n_h, n_c = int(onnx_meta["n_person"]), int(onnx_meta["n_hand"]), int(onnx_meta["n_ctx"])
+        elif isinstance(views, (list, tuple)) and len(views) >= 3:
+            n_p, n_h, n_c = int(views[0]), int(views[1]), int(views[2])
+        else:
+            n_p, n_h, n_c = 4, 4, 2
+        return {
+            "crop_hw": int(self._rgb_spec.get("crop_hw", 160)),
+            "n_person": n_p,
+            "n_hand": n_h,
+            "n_ctx": n_c,
+        }
+
+    def _register_shared_action_rpc(self) -> None:
+        manifest = getattr(self.action_backend, "manifest", {}) or {}
+        eng_spec = manifest.get("engine") or {}
+        act_path = getattr(self.action_backend, "engine_path", None)
+        act_sha = eng_spec.get("sha256", "")
+        if eng_spec.get("kind") != "onnx_cpu" or not act_path or not act_sha or not Path(act_path).is_file():
+            self._shared_rpc = None
+            return
+        rgb_meta = self._resolve_rgb_meta() if self._rgb_spec is not None else {}
+        self._shared_rgb_meta = rgb_meta if self._rgb_path is not None else None
+        spec = {
+            "action_onnx": str(act_path),
+            "action_sha": str(act_sha),
+            "rgb_onnx": str(self._rgb_path) if self._rgb_path is not None else "",
+            "rgb_sha": str((self._rgb_spec or {}).get("sha256", "")) if self._rgb_path is not None else "",
+            "taxonomy_hash": str(manifest.get("taxonomy_sha256", schema_hash(self.labels))),
+            "normalization": str(getattr(self.action_backend, "normalization", "fix")),
+            "action_shape": [int(x) for x in manifest.get("input_shape", [1, 2, 100, 17, 3])],
+            "rgb_meta": rgb_meta,
+            "use_tensorrt": bool(self._use_tensorrt),
+        }
+        try:
+            self._shared_rpc.register_action_spec(spec)
+        except Exception as error:
+            log.warning("[official126] shared action RPC register failed; falling back to local ORT: %s", error)
+            self._shared_rpc = None
+            self._shared_rgb_meta = None
+            if self._use_tensorrt:
+                self._maybe_start_trt_promotion()
+
+    @property
+    def uses_shared_rpc(self) -> bool:
+        return self._shared_rpc is not None
 
     def _maybe_start_trt_promotion(self) -> None:
         manifest = getattr(self.action_backend, "manifest", {}) or {}
@@ -1245,6 +1312,8 @@ class OfficialSegmentMultimodalBackend:
 
     @property
     def is_gpu_accelerated(self) -> bool:
+        if self._shared_rpc is not None:
+            return bool(self._shared_rpc.is_action_gpu_ready())
         if self._trt_mgr is None or self._trt_key is None:
             return False
         return self._trt_mgr.get_engines_if_ready(self._trt_key) is not None
@@ -1413,90 +1482,30 @@ class OfficialSegmentMultimodalBackend:
         if blob is None:
             return None
 
-        trt_bundle = (
-            self._trt_mgr.acquire_engines(self._trt_key)
-            if (self._trt_mgr is not None and self._trt_key is not None)
-            else None
-        )
-        if trt_bundle is None and self._trt_mgr is not None and self._trt_key is not None:
-            self._trt_mgr.maybe_retry_if_due(self._trt_key)
-        eng_kind = ((getattr(self.action_backend, "manifest", {}) or {}).get("engine") or {}).get("kind", "onnx_cpu")
-        action_runtime = "tensorrt_gpu" if eng_kind != "onnx_cpu" else "onnx_cpu"
         body_logits = None
         used_rgb = False
         rgb_runtime = "none"
-        try:
-            trt_pair = (
-                (trt_bundle.action_adapter, trt_bundle.rgb_adapter)
-                if trt_bundle is not None
-                else None
-            )
-            if trt_pair is not None:
-                try:
-                    raw_body = trt_pair[0].infer(blob)
-                    if isinstance(raw_body, (list, tuple)):
-                        raw_body = raw_body[0]
-                    cand = np.asarray(raw_body, dtype=np.float32).reshape(-1)
-                    if cand.size != 126 or not np.isfinite(cand).all():
-                        raise ActionBackendError("TensorRT action returned non-finite or malformed logits")
-                    body_logits = cand
-                    action_runtime = "tensorrt_gpu"
-                except Exception as error:
-                    log.warning("[official126] TensorRT action infer failed; falling back to CPU ORT: %s", error)
-                    self._trt_mgr.mark_failed(self._trt_key, gen=trt_bundle.gen)
-                    trt_pair = None
-                    body_logits = None
-            if body_logits is None:
-                engine = self.action_backend._ensure_engine(self._onnx_session_cache)
-                action_runtime = (
-                    "tensorrt_gpu"
-                    if (eng_kind != "onnx_cpu" or type(engine).__name__ == "TensorRTEngine")
-                    else "onnx_cpu"
-                )
-                raw_body = engine.infer(blob)
-                if isinstance(raw_body, (list, tuple)):
-                    raw_body = raw_body[0]
-                body_logits = np.asarray(raw_body, dtype=np.float32).reshape(-1)
-                if body_logits.size != 126 or not np.isfinite(body_logits).all():
-                    raise ActionBackendError("expected finite 126-class skeleton logits")
+        if self._shared_rpc is not None:
+            cand, action_runtime = self._shared_rpc.infer_action(blob)
+            body_logits = np.asarray(cand, dtype=np.float32).reshape(-1)
+            if body_logits.size != 126 or not np.isfinite(body_logits).all():
+                raise ActionBackendError("shared action RPC returned invalid 126-class logits")
             body_probs = _softmax_1d(body_logits)
-
             final_probs = body_probs
-            rgb_engine = None
-            if trigger not in ("contended_safety_ske", "live_segment_ske"):
-                if trt_pair is not None and trt_pair[1] is not None:
-                    rgb_engine = trt_pair[1]
-                else:
-                    rgb_engine = self._ensure_rgb_engine()
-            if rgb_engine is not None and patched_list:
-                rgb_logits = None
-                is_trt_rgb = (trt_pair is not None and rgb_engine is trt_pair[1])
-                run_cpu_rgb = not is_trt_rgb
-                if is_trt_rgb:
-                    try:
-                        rgb_tensor = build_rgb_tensor_from_patches(
-                            patched_list, rgb_engine.n_person, rgb_engine.n_hand, rgb_engine.n_ctx, rgb_engine.crop_hw
-                        )
-                        if rgb_tensor is not None:
-                            cand_r = np.asarray(rgb_engine.infer_logits(rgb_tensor), dtype=np.float32).reshape(-1)
-                            if cand_r.size != 126 or not np.isfinite(cand_r).all():
-                                raise ActionBackendError("TensorRT RGB returned non-finite or malformed logits")
-                            rgb_logits = cand_r
-                            rgb_runtime = "tensorrt_gpu"
-                    except Exception as error:
-                        log.warning("[official126] TensorRT RGB infer failed; falling back to CPU ORT: %s", error)
-                        self._trt_mgr.mark_failed(self._trt_key, gen=trt_bundle.gen)
-                        rgb_engine = self._ensure_rgb_engine()
-                        rgb_logits = None
-                        run_cpu_rgb = True
-                if run_cpu_rgb and rgb_logits is None and rgb_engine is not None:
-                    rgb_tensor = build_rgb_tensor_from_patches(
-                        patched_list, rgb_engine.n_person, rgb_engine.n_hand, rgb_engine.n_ctx, rgb_engine.crop_hw
-                    )
-                    if rgb_tensor is not None:
-                        rgb_logits = rgb_engine.infer_logits(rgb_tensor)
-                        rgb_runtime = "onnx_cpu"
-                if rgb_logits is not None:
+            if (
+                trigger not in ("contended_safety_ske", "live_segment_ske")
+                and self._shared_rgb_meta is not None
+                and patched_list
+            ):
+                rm = self._shared_rgb_meta
+                rgb_tensor = build_rgb_tensor_from_patches(
+                    patched_list, rm["n_person"], rm["n_hand"], rm["n_ctx"], rm["crop_hw"]
+                )
+                if rgb_tensor is not None:
+                    cand_r, rgb_runtime = self._shared_rpc.infer_rgb(rgb_tensor)
+                    rgb_logits = np.asarray(cand_r, dtype=np.float32).reshape(-1)
+                    if rgb_logits.size != 126 or not np.isfinite(rgb_logits).all():
+                        raise ActionBackendError("shared RGB RPC returned invalid 126-class logits")
                     rgb_probs = _softmax_1d(rgb_logits)
                     span_s = float(times[-1] - times[0]) if len(times) > 1 else 0.0
                     obs_fps = (len(times) - 1) / span_s if span_s > 1e-3 else 12.0
@@ -1512,9 +1521,106 @@ class OfficialSegmentMultimodalBackend:
                         final_probs = (0.75 * body_probs + 0.25 * rgb_probs).astype(np.float32)
                         final_probs /= final_probs.sum()
                     used_rgb = True
-        finally:
-            if trt_bundle is not None:
-                trt_bundle.release()
+        else:
+            trt_bundle = (
+                self._trt_mgr.acquire_engines(self._trt_key)
+                if (self._trt_mgr is not None and self._trt_key is not None)
+                else None
+            )
+            if trt_bundle is None and self._trt_mgr is not None and self._trt_key is not None:
+                self._trt_mgr.maybe_retry_if_due(self._trt_key)
+            eng_kind = ((getattr(self.action_backend, "manifest", {}) or {}).get("engine") or {}).get("kind", "onnx_cpu")
+            action_runtime = "tensorrt_gpu" if eng_kind != "onnx_cpu" else "onnx_cpu"
+            try:
+                trt_pair = (
+                    (trt_bundle.action_adapter, trt_bundle.rgb_adapter)
+                    if trt_bundle is not None
+                    else None
+                )
+                if trt_pair is not None:
+                    try:
+                        raw_body = trt_pair[0].infer(blob)
+                        if isinstance(raw_body, (list, tuple)):
+                            raw_body = raw_body[0]
+                        cand = np.asarray(raw_body, dtype=np.float32).reshape(-1)
+                        if cand.size != 126 or not np.isfinite(cand).all():
+                            raise ActionBackendError("TensorRT action returned non-finite or malformed logits")
+                        body_logits = cand
+                        action_runtime = "tensorrt_gpu"
+                    except Exception as error:
+                        log.warning("[official126] TensorRT action infer failed; falling back to CPU ORT: %s", error)
+                        self._trt_mgr.mark_failed(self._trt_key, gen=trt_bundle.gen)
+                        trt_pair = None
+                        body_logits = None
+                if body_logits is None:
+                    engine = self.action_backend._ensure_engine(self._onnx_session_cache)
+                    action_runtime = (
+                        "tensorrt_gpu"
+                        if (eng_kind != "onnx_cpu" or type(engine).__name__ == "TensorRTEngine")
+                        else "onnx_cpu"
+                    )
+                    raw_body = engine.infer(blob)
+                    if isinstance(raw_body, (list, tuple)):
+                        raw_body = raw_body[0]
+                    body_logits = np.asarray(raw_body, dtype=np.float32).reshape(-1)
+                    if body_logits.size != 126 or not np.isfinite(body_logits).all():
+                        raise ActionBackendError("expected finite 126-class skeleton logits")
+                body_probs = _softmax_1d(body_logits)
+
+                final_probs = body_probs
+                rgb_engine = None
+                if trigger not in ("contended_safety_ske", "live_segment_ske"):
+                    if trt_pair is not None and trt_pair[1] is not None:
+                        rgb_engine = trt_pair[1]
+                    else:
+                        rgb_engine = self._ensure_rgb_engine()
+                if rgb_engine is not None and patched_list:
+                    rgb_logits = None
+                    is_trt_rgb = (trt_pair is not None and rgb_engine is trt_pair[1])
+                    run_cpu_rgb = not is_trt_rgb
+                    if is_trt_rgb:
+                        try:
+                            rgb_tensor = build_rgb_tensor_from_patches(
+                                patched_list, rgb_engine.n_person, rgb_engine.n_hand, rgb_engine.n_ctx, rgb_engine.crop_hw
+                            )
+                            if rgb_tensor is not None:
+                                cand_r = np.asarray(rgb_engine.infer_logits(rgb_tensor), dtype=np.float32).reshape(-1)
+                                if cand_r.size != 126 or not np.isfinite(cand_r).all():
+                                    raise ActionBackendError("TensorRT RGB returned non-finite or malformed logits")
+                                rgb_logits = cand_r
+                                rgb_runtime = "tensorrt_gpu"
+                        except Exception as error:
+                            log.warning("[official126] TensorRT RGB infer failed; falling back to CPU ORT: %s", error)
+                            self._trt_mgr.mark_failed(self._trt_key, gen=trt_bundle.gen)
+                            rgb_engine = self._ensure_rgb_engine()
+                            rgb_logits = None
+                            run_cpu_rgb = True
+                    if run_cpu_rgb and rgb_logits is None and rgb_engine is not None:
+                        rgb_tensor = build_rgb_tensor_from_patches(
+                            patched_list, rgb_engine.n_person, rgb_engine.n_hand, rgb_engine.n_ctx, rgb_engine.crop_hw
+                        )
+                        if rgb_tensor is not None:
+                            rgb_logits = rgb_engine.infer_logits(rgb_tensor)
+                            rgb_runtime = "onnx_cpu"
+                    if rgb_logits is not None:
+                        rgb_probs = _softmax_1d(rgb_logits)
+                        span_s = float(times[-1] - times[0]) if len(times) > 1 else 0.0
+                        obs_fps = (len(times) - 1) / span_s if span_s > 1e-3 else 12.0
+                        if self._split_router_cfg is not None:
+                            final_probs = fuse_v12_split_router(
+                                body_probs, rgb_probs, self._split_router_cfg
+                            )
+                        elif self.router_cfg is not None and "theta" in self.router_cfg:
+                            final_probs = fuse_calibrated_router(
+                                body_probs, rgb_probs, self.router_cfg, observation_fps=obs_fps
+                            )
+                        else:
+                            final_probs = (0.75 * body_probs + 0.25 * rgb_probs).astype(np.float32)
+                            final_probs /= final_probs.sum()
+                        used_rgb = True
+            finally:
+                if trt_bundle is not None:
+                    trt_bundle.release()
 
         if not np.isfinite(final_probs).all() or float(final_probs.sum()) <= 0.0:
             raise ActionBackendError("segment classifier produced non-finite probabilities")

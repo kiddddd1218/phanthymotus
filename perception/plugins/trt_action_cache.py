@@ -789,7 +789,7 @@ class TrtActionEngineManager:
 
     def _run_isolated_build(
         self, *, role: str, onnx_path: Path, onnx_sha: str, taxonomy_hash: str, normalization: str,
-        shape: tuple, engine_out: Path, failed_out: Path, timeout_s: float,
+        shape: tuple, engine_out: Path, failed_out: Path, timeout_s: float, prefer_fp16: bool = True,
     ) -> str:
         # Reserve TEARDOWN_RESERVE_S so killpg + reap completes inside timeout_s and BEFORE lock release.
         exec_budget = max(10.0, float(timeout_s) - TEARDOWN_RESERVE_S)
@@ -802,6 +802,8 @@ class TrtActionEngineManager:
             "--workspace-mib", "64",
             "--deadline-s", str(max(10.0, exec_budget - 4.0)),
         ]
+        if not prefer_fp16:
+            cmd.append("--no-fp16")
         env = dict(os.environ)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["OMP_NUM_THREADS"] = "1"
@@ -878,6 +880,7 @@ class TrtActionEngineManager:
                                     taxonomy_hash=spec["taxonomy_hash"], normalization=spec["normalization"],
                                     shape=spec["shape"], engine_out=engine_p, failed_out=failed_p,
                                     timeout_s=min(build_rem, 120.0),
+                                    prefer_fp16=bool(spec.get("prefer_fp16", True)),
                                 )
                                 if status == "ok" and has_verified_cache_metadata(engine_p, spec["onnx_sha"], trt_ver):
                                     return "ok"

@@ -77,6 +77,71 @@ def _mp_leader(engine_path, shm_dir, ready_ev):
     time.sleep(60.0)
 
 
+def _mp_leader_with_action(engine_path, shm_dir, ready_ev):
+    sess = open_shared_pose_session(
+        engine_path,
+        session_factory=lambda: _FakeVisionSession(engine_path, delay_s=0.02),
+        shm_dir=shm_dir,
+        timeout_s=10.0,
+        action_trt_loader=_make_fake_action_trt_loader,
+    )
+    assert sess.role == "leader"
+    ready_ev.set()
+    time.sleep(60.0)
+
+
+class _FakeActionOrRgbTrt:
+    def __init__(self, role):
+        self.role = role
+        self.owner_tid = threading.get_ident()
+        self.closed = False
+
+    def infer(self, arr):
+        if threading.get_ident() != self.owner_tid:
+            raise AssertionError("CUDA thread affinity violated for %s" % self.role)
+        out = np.linspace(-1.0, 1.0, 126, dtype=np.float32)
+        out[5 if self.role == "action126" else 12] = float(np.mean(arr)) + (3.5 if self.role == "action126" else 4.2)
+        return [out.reshape(1, 126)]
+
+    def close(self):
+        self.closed = True
+
+
+def _make_fake_action_trt_loader(role, spec):
+    return _FakeActionOrRgbTrt(role)
+
+
+def _mp_action_worker(wid, engine_path, shm_dir, spec, barrier, q):
+    sess = open_shared_pose_session(
+        engine_path,
+        session_factory=lambda: _FakeVisionSession(engine_path, delay_s=0.01),
+        shm_dir=shm_dir,
+        timeout_s=15.0,
+        action_trt_loader=_make_fake_action_trt_loader,
+    )
+    try:
+        sess.register_action_spec(spec)
+        t_end = time.monotonic() + 8.0
+        while not sess.is_action_gpu_ready() and time.monotonic() < t_end:
+            time.sleep(0.02)
+        val = (wid + 1) * 17 % 240
+        frame = np.full((480, 640, 3), val, dtype=np.uint8)
+        blob = np.full((1, 2, 100, 17, 3), 0.05 * (wid + 1), dtype=np.float32)
+        rgb = np.full((1, 8, 3, 32, 32), 0.04 * (wid + 1), dtype=np.float32)
+        for _ in range(4):
+            outs, _ = sess.infer(frame)
+            assert abs(float(outs[0][0, 0, 0]) - (val / 255.0)) < 0.01
+            la, rta = sess.infer_action(blob)
+            lr, rtr = sess.infer_rgb(rgb)
+            assert rta == "tensorrt_gpu" and rtr == "tensorrt_gpu"
+            assert abs(float(la[5]) - (0.05 * (wid + 1) + 3.5)) < 1e-4
+            assert abs(float(lr[12]) - (0.04 * (wid + 1) + 4.2)) < 1e-4
+        q.put((wid, sess.role, sess.is_action_gpu_ready()))
+        barrier.wait(timeout=15.0)
+    finally:
+        sess.close()
+
+
 class SharedPoseRpcTests(unittest.TestCase):
     def test_ten_process_leader_election_exact_parity_and_single_cuda_thread(self):
         with tempfile.TemporaryDirectory() as td:
@@ -203,6 +268,330 @@ class SharedPoseRpcTests(unittest.TestCase):
                 finally:
                     p2.shutdown()
                     p1.shutdown()
+
+    def test_shared_action_and_rgb_rpc_gpu_promotion_and_single_cuda_thread(self):
+        with tempfile.TemporaryDirectory() as td:
+            eng = os.path.join(td, "yolo26s-pose.engine")
+            with open(eng, "wb") as fh:
+                fh.write(b"fake-trt-plan" * 256)
+            shm = os.path.join(td, "shm")
+            seen_tids = []
+            pose_tids = []
+
+            def _make_pose():
+                vs = _FakeVisionSession(eng, delay_s=0.01)
+                pose_tids.append(vs._engine.owner_tid)
+                return vs
+
+            def _load_trt(role, spec):
+                inst = _FakeActionOrRgbTrt(role)
+                seen_tids.append((role, inst.owner_tid))
+                return inst
+
+            leader = open_shared_pose_session(
+                eng, session_factory=_make_pose, shm_dir=shm, timeout_s=10.0, action_trt_loader=_load_trt
+            )
+            client = open_shared_pose_session(
+                eng, session_factory=_make_pose, shm_dir=shm, timeout_s=10.0, action_trt_loader=_load_trt
+            )
+            try:
+                self.assertEqual(leader.role, "leader")
+                self.assertEqual(client.role, "client")
+                spec = {
+                    "action_onnx": os.path.join(td, "action126.onnx"),
+                    "action_sha": "a" * 64,
+                    "rgb_onnx": os.path.join(td, "rgb126.onnx"),
+                    "rgb_sha": "b" * 64,
+                    "taxonomy_hash": "c" * 64,
+                    "normalization": "fix",
+                    "action_shape": [1, 2, 100, 17, 3],
+                    "rgb_meta": {"crop_hw": 64, "n_person": 3, "n_hand": 3, "n_ctx": 2},
+                    "use_tensorrt": True,
+                }
+                client.register_action_spec(spec)
+                deadline = time.monotonic() + 5.0
+                while not leader.is_action_gpu_ready() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(leader.is_action_gpu_ready())
+                self.assertEqual(len(pose_tids), 1)
+                self.assertEqual({r for r, _ in seen_tids}, {"action126", "rgb126"})
+                # Pose, Action, and RGB MUST all share the exact single leader GPU thread!
+                self.assertTrue(all(tid == pose_tids[0] for _, tid in seen_tids))
+
+                blob = np.full((1, 2, 100, 17, 3), 0.25, dtype=np.float32)
+                rgb = np.full((1, 8, 3, 64, 64), 0.40, dtype=np.float32)
+                la, rta = leader.infer_action(blob)
+                ca, crta = client.infer_action(blob)
+                lr, rtr = leader.infer_rgb(rgb)
+                cr, crtr = client.infer_rgb(rgb)
+                self.assertEqual((rta, crta, rtr, crtr), ("tensorrt_gpu",) * 4)
+                self.assertTrue(client.is_action_gpu_ready())
+                self.assertTrue(np.allclose(la, ca, atol=1e-6))
+                self.assertTrue(np.allclose(lr, cr, atol=1e-6))
+                # Pose socket still runs cleanly alongside Action/RGB socket
+                frame = np.full((480, 640, 3), 90, dtype=np.uint8)
+                o1, _ = leader.infer(frame)
+                o2, _ = client.infer(frame)
+                self.assertTrue(np.allclose(o1[0], o2[0], atol=1e-4))
+            finally:
+                client.close()
+                leader.close()
+
+    def test_shared_action_cpu_fallback_during_build_then_promotes_and_drops_cpu(self):
+        from unittest.mock import patch
+
+        class _FakeCpuAct:
+            def __init__(self, path, tax, norm):
+                self.created = True
+            def infer(self, blob):
+                out = np.zeros((1, 126), dtype=np.float32)
+                out[0, 5] = float(np.mean(blob)) + 3.5
+                return [out]
+
+        class _FakeCpuRgb:
+            def __init__(self, path, tax):
+                self.created = True
+            def infer_logits(self, arr):
+                out = np.zeros((126,), dtype=np.float32)
+                out[12] = float(np.mean(arr)) + 4.2
+                return out
+
+        with tempfile.TemporaryDirectory() as td:
+            eng = os.path.join(td, "yolo26s-pose.engine")
+            with open(eng, "wb") as fh:
+                fh.write(b"fake-trt-plan" * 256)
+            shm = os.path.join(td, "shm")
+            unblock = threading.Event()
+
+            def _slow_trt(role, spec):
+                unblock.wait(timeout=10.0)
+                return _FakeActionOrRgbTrt(role)
+
+            leader = open_shared_pose_session(
+                eng, session_factory=lambda: _FakeVisionSession(eng, delay_s=0.01),
+                shm_dir=shm, timeout_s=10.0, action_trt_loader=_slow_trt,
+            )
+            client = open_shared_pose_session(
+                eng, session_factory=lambda: _FakeVisionSession(eng, delay_s=0.01),
+                shm_dir=shm, timeout_s=10.0, action_trt_loader=_slow_trt,
+            )
+            try:
+                with patch("plugins.official_action._OnnxEngine", _FakeCpuAct), \
+                     patch("plugins.official_segment._RgbOnnxEngine", _FakeCpuRgb):
+                    spec = {
+                        "action_onnx": os.path.join(td, "action126.onnx"),
+                        "action_sha": "a" * 64,
+                        "rgb_onnx": os.path.join(td, "rgb126.onnx"),
+                        "rgb_sha": "b" * 64,
+                        "taxonomy_hash": "c" * 64,
+                        "normalization": "fix",
+                        "action_shape": [1, 2, 100, 17, 3],
+                        "rgb_meta": {"crop_hw": 32, "n_person": 3, "n_hand": 3, "n_ctx": 2},
+                        "use_tensorrt": True,
+                    }
+                    client.register_action_spec(spec)
+                    blob = np.full((1, 2, 100, 17, 3), 0.1, dtype=np.float32)
+                    rgb = np.full((1, 8, 3, 32, 32), 0.2, dtype=np.float32)
+                    la1, rt1 = client.infer_action(blob)
+                    lr1, rtr1 = client.infer_rgb(rgb)
+                    self.assertEqual((rt1, rtr1), ("onnx_cpu", "onnx_cpu"))
+                    self.assertFalse(client.is_action_gpu_ready())
+                    self.assertIsNotNone(leader._cpu_action_engine)
+                    self.assertIsNotNone(leader._cpu_rgb_engine)
+
+                    unblock.set()
+                    deadline = time.monotonic() + 5.0
+                    while not leader.is_action_gpu_ready() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertTrue(leader.is_action_gpu_ready())
+                    self.assertIsNone(leader._cpu_action_engine)
+                    self.assertIsNone(leader._cpu_rgb_engine)
+                    la2, rt2 = client.infer_action(blob)
+                    lr2, rtr2 = client.infer_rgb(rgb)
+                    self.assertEqual((rt2, rtr2), ("tensorrt_gpu", "tensorrt_gpu"))
+                    self.assertTrue(client.is_action_gpu_ready())
+                    self.assertEqual(int(la1.argmax()), int(la2.argmax()))
+                    self.assertEqual(int(lr1.argmax()), int(lr2.argmax()))
+            finally:
+                unblock.set()
+                client.close()
+                leader.close()
+
+    def test_shared_action_rpc_leader_sigkill_failover_re_registers_spec(self):
+        with tempfile.TemporaryDirectory() as td:
+            eng = os.path.join(td, "yolo26s-pose.engine")
+            with open(eng, "wb") as fh:
+                fh.write(b"fake-trt-plan" * 512)
+            shm = os.path.join(td, "shm")
+            ready = mp.Event()
+            lp = mp.Process(target=_mp_leader_with_action, args=(eng, shm, ready))
+            lp.start()
+            try:
+                self.assertTrue(ready.wait(5.0))
+                cli = open_shared_pose_session(
+                    eng,
+                    session_factory=lambda: _FakeVisionSession(eng, delay_s=0.02),
+                    shm_dir=shm,
+                    timeout_s=10.0,
+                    action_trt_loader=_make_fake_action_trt_loader,
+                )
+                try:
+                    self.assertEqual(cli.role, "client")
+                    spec = {
+                        "action_onnx": os.path.join(td, "action126.onnx"),
+                        "action_sha": "a" * 64,
+                        "rgb_onnx": os.path.join(td, "rgb126.onnx"),
+                        "rgb_sha": "b" * 64,
+                        "taxonomy_hash": "c" * 64,
+                        "normalization": "fix",
+                        "action_shape": [1, 2, 100, 17, 3],
+                        "rgb_meta": {"crop_hw": 32, "n_person": 3, "n_hand": 3, "n_ctx": 2},
+                        "use_tensorrt": True,
+                    }
+                    cli.register_action_spec(spec)
+                    blob = np.full((1, 2, 100, 17, 3), 0.3, dtype=np.float32)
+                    rgb = np.full((1, 8, 3, 32, 32), 0.5, dtype=np.float32)
+                    # Wait briefly for leader's fake TRT loader to finish
+                    t_end = time.monotonic() + 5.0
+                    while time.monotonic() < t_end:
+                        try:
+                            la1, rt1 = cli.infer_action(blob)
+                            lr1, rtr1 = cli.infer_rgb(rgb)
+                            if rt1 == "tensorrt_gpu" and rtr1 == "tensorrt_gpu":
+                                break
+                        except Exception:
+                            pass
+                        time.sleep(0.05)
+                    self.assertEqual((rt1, rtr1), ("tensorrt_gpu", "tensorrt_gpu"))
+
+                    os.kill(lp.pid, signal.SIGKILL)
+                    lp.join(timeout=5.0)
+                    # Client promotes itself on next action call, serves via CPU fallback if TRT
+                    # thread is still starting, and promotes to GPU TRT on its own CUDA thread!
+                    from unittest.mock import patch
+
+                    class _FailoverCpuAct:
+                        def __init__(self, path, tax, norm): pass
+                        def infer(self, b):
+                            o = np.linspace(-1.0, 1.0, 126, dtype=np.float32)
+                            o[5] = float(np.mean(b)) + 3.5
+                            return [o.reshape(1, 126)]
+
+                    with patch("plugins.official_action._OnnxEngine", _FailoverCpuAct):
+                        la2, _ = cli.infer_action(blob)
+                    self.assertEqual(cli.role, "leader")
+                    self.assertTrue(np.allclose(la1, la2, atol=1e-6))
+                    t_end = time.monotonic() + 5.0
+                    while not cli.is_action_gpu_ready() and time.monotonic() < t_end:
+                        time.sleep(0.02)
+                    self.assertTrue(cli.is_action_gpu_ready())
+                    la3, rt3 = cli.infer_action(blob)
+                    lr3, rtr3 = cli.infer_rgb(rgb)
+                    self.assertEqual((rt3, rtr3), ("tensorrt_gpu", "tensorrt_gpu"))
+                    self.assertTrue(np.allclose(la1, la3, atol=1e-6))
+                    self.assertTrue(np.allclose(lr1, lr3, atol=1e-6))
+                finally:
+                    cli.close()
+            finally:
+                if lp.is_alive():
+                    os.kill(lp.pid, signal.SIGKILL)
+                    lp.join(timeout=5.0)
+
+    def test_official_segment_backend_shared_rpc_zero_local_ort(self):
+        import hashlib
+        import json
+        from pathlib import Path
+        from unittest.mock import patch
+        from plugins.official_action import OfficialActionBackend, FORMAT, canonical_labels, schema_hash
+        from plugins.official_segment import OfficialSegmentMultimodalBackend
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            act_p = tdp / "action126.onnx"
+            rgb_p = tdp / "rgb126.onnx"
+            act_p.write_bytes(b"fake-action-onnx")
+            rgb_p.write_bytes(b"fake-rgb-onnx")
+            act_sha = hashlib.sha256(act_p.read_bytes()).hexdigest()
+            rgb_sha = hashlib.sha256(rgb_p.read_bytes()).hexdigest()
+            labels = canonical_labels()
+            tax_sha = schema_hash(labels)
+            man_p = tdp / "artifact.json"
+            man_p.write_text(json.dumps({
+                "format": FORMAT, "taxonomy_sha256": tax_sha, "classes": labels,
+                "input_shape": [1, 2, 100, 17, 3], "output_shape": [1, 126], "output_kind": "logits",
+                "preprocessing": {"normalization": "fix", "order": "normalize_then_resample", "resample": "linear_time",
+                                  "joint_channels": "COCO17 x/y/confidence", "person_slots": "primary_then_zero"},
+                "engine": {"kind": "onnx_cpu", "file": "action126.onnx", "sha256": act_sha},
+                "rgb_engine": {"kind": "onnx_cpu", "file": "rgb126.onnx", "sha256": rgb_sha, "crop_hw": 32, "views": [3, 3, 2]},
+            }), encoding="utf-8")
+            eng = os.path.join(td, "yolo26s-pose.engine")
+            with open(eng, "wb") as fh:
+                fh.write(b"fake-trt-plan" * 256)
+            shm = os.path.join(td, "shm")
+            leader = open_shared_pose_session(
+                eng, session_factory=lambda: _FakeVisionSession(eng, delay_s=0.01),
+                shm_dir=shm, timeout_s=10.0, action_trt_loader=_make_fake_action_trt_loader,
+            )
+            client = open_shared_pose_session(
+                eng, session_factory=lambda: _FakeVisionSession(eng, delay_s=0.01),
+                shm_dir=shm, timeout_s=10.0, action_trt_loader=_make_fake_action_trt_loader,
+            )
+            try:
+                def _forbid(*a, **kw):
+                    raise AssertionError("shared_rpc client must NEVER construct local ORT engine!")
+                with patch("plugins.official_action._OnnxEngine", side_effect=_forbid), \
+                     patch("plugins.official_segment._RgbOnnxEngine", side_effect=_forbid):
+                    clf = OfficialActionBackend(manifest_path=str(man_p))
+                    seg = OfficialSegmentMultimodalBackend(clf, use_tensorrt=True, shared_rpc=client)
+                    self.assertTrue(seg.uses_shared_rpc)
+                    t_end = time.monotonic() + 5.0
+                    while not leader.is_action_gpu_ready() and time.monotonic() < t_end:
+                        time.sleep(0.02)
+                    kp = np.zeros((1, 17, 3), dtype=np.float32)
+                    kp[0, :, 0] = 320.0; kp[0, :, 1] = 240.0; kp[0, :, 2] = 0.9
+                    box = np.array([[200.0, 100.0, 440.0, 400.0]], dtype=np.float32)
+                    sc = np.array([0.95], dtype=np.float32)
+                    patch_arr = np.full((32, 32, 3), 128, dtype=np.uint8)
+                    recs = [[i * 0.1, i * 0.1, box, sc, kp, (480, 640), (patch_arr, patch_arr, patch_arr, 0), {0: 1}] for i in range(6)]
+                    res = seg.recognize_segment(recs, trigger="quiet_confirm")
+                    self.assertIsNotNone(res)
+                    self.assertEqual(res["evidence"]["action_runtime"], "tensorrt_gpu")
+                    self.assertEqual(res["evidence"]["rgb_runtime"], "tensorrt_gpu")
+                    self.assertTrue(res["evidence"]["rgb_used"])
+                    self.assertTrue(seg.is_gpu_accelerated)
+            finally:
+                client.close()
+                leader.close()
+
+    def test_ten_process_shared_pose_action_rgb_concurrency(self):
+        with tempfile.TemporaryDirectory() as td:
+            eng = os.path.join(td, "yolo26s-pose.engine")
+            with open(eng, "wb") as fh:
+                fh.write(b"fake-trt-plan" * 512)
+            shm = os.path.join(td, "shm")
+            spec = {
+                "action_onnx": os.path.join(td, "action126.onnx"),
+                "action_sha": "a" * 64,
+                "rgb_onnx": os.path.join(td, "rgb126.onnx"),
+                "rgb_sha": "b" * 64,
+                "taxonomy_hash": "c" * 64,
+                "normalization": "fix",
+                "action_shape": [1, 2, 100, 17, 3],
+                "rgb_meta": {"crop_hw": 32, "n_person": 3, "n_hand": 3, "n_ctx": 2},
+                "use_tensorrt": True,
+            }
+            q = mp.Queue()
+            barrier = mp.Barrier(10)
+            procs = [mp.Process(target=_mp_action_worker, args=(i, eng, shm, spec, barrier, q)) for i in range(10)]
+            for p in procs:
+                p.start()
+            for p in procs:
+                p.join(timeout=25.0)
+            self.assertTrue(all(p.exitcode == 0 for p in procs), [p.exitcode for p in procs])
+            rows = [q.get() for _ in range(10)]
+            self.assertEqual(sum(r[1] == "leader" for r in rows), 1)
+            self.assertEqual(sum(r[1] == "client" for r in rows), 9)
+            self.assertTrue(all(r[2] is True for r in rows))
 
 
 if __name__ == "__main__":
