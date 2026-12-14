@@ -6,7 +6,7 @@ from pathlib import Path
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -831,6 +831,30 @@ class OfficialSegmentTests(unittest.TestCase):
         # Empty or length-mismatched probe sets must be rejected (never vacuously pass!)
         self.assertFalse(check_logits_parity([], [], fp16=True)[0])
         self.assertFalse(check_logits_parity(ref, [], fp16=True)[0])
+
+    def test_shared_action_registration_failure_uses_ort_without_local_trt(self):
+        rpc = Mock(spec=["register_action_spec", "infer_action"])
+        rpc.register_action_spec.side_effect = ConnectionError("leader disconnected")
+        kp = np.full((1, 17, 3), 200.0, dtype=np.float32)
+        kp[0, :, 2] = 0.9
+        records = [[0.0, 0.0, np.array([[100, 100, 300, 400]], np.float32),
+                    np.array([0.95], np.float32), kp, (480, 640), None]]
+
+        for client in (rpc, object()):
+            with self.subTest(client=client):
+                action = OfficialActionBackend(manifest_path=self.root / "artifact.json")
+                cpu = _FakeBodyEngine()
+                with patch("plugins.official_action._OnnxEngine", return_value=cpu), \
+                     patch.object(OfficialSegmentMultimodalBackend, "_maybe_start_trt_promotion") as promote:
+                    seg = OfficialSegmentMultimodalBackend(action, shared_rpc=client, use_tensorrt=True)
+                    result = seg.recognize_segment(records)
+                    promote.assert_not_called()
+                self.assertFalse(seg.uses_shared_rpc)
+                self.assertFalse(seg.is_gpu_accelerated)
+                self.assertEqual(cpu.calls, 1)
+                self.assertEqual(result["evidence"]["action_runtime"], "onnx_cpu")
+        rpc.register_action_spec.assert_called_once()
+        rpc.infer_action.assert_not_called()
 
     def test_v11_trt_promotion_and_runtime_fallback_to_cpu_ort(self):
         import os

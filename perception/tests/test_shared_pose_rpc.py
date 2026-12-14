@@ -1,5 +1,6 @@
 """Tests for cross-container shared GPU pose RPC server, client, and failover."""
 import multiprocessing as mp
+from concurrent.futures import ThreadPoolExecutor
 import os
 import signal
 import tempfile
@@ -46,7 +47,7 @@ class _FakeVisionSession:
         self._engine.close()
 
 
-def _mp_worker(wid, engine_path, shm_dir, n_frames, q):
+def _mp_worker(wid, engine_path, shm_dir, n_frames, q, finished):
     sess = open_shared_pose_session(
         engine_path,
         session_factory=lambda: _FakeVisionSession(engine_path),
@@ -61,7 +62,9 @@ def _mp_worker(wid, engine_path, shm_dir, n_frames, q):
         assert (meta.orig_w, meta.orig_h) == (640, 480)
         assert abs(float(outs[0][0, 0, 0]) - (val / 255.0)) < 0.01
     q.put((wid, sess.role))
-    time.sleep(0.20)
+    # Keep the fastest process alive until all peers finish. Closing the
+    # leader early would turn this election test into a failover test.
+    finished.wait(timeout=15)
     sess.close()
 
 
@@ -70,6 +73,7 @@ def _mp_leader(engine_path, shm_dir, ready_ev):
         engine_path,
         session_factory=lambda: _FakeVisionSession(engine_path, delay_s=0.02),
         shm_dir=shm_dir,
+        group="test-reconnect", worker_id=1, min_workers=1,
         timeout_s=10.0,
     )
     assert sess.role == "leader"
@@ -82,6 +86,7 @@ def _mp_leader_with_action(engine_path, shm_dir, ready_ev):
         engine_path,
         session_factory=lambda: _FakeVisionSession(engine_path, delay_s=0.02),
         shm_dir=shm_dir,
+        group="test-reconnect", worker_id=1, min_workers=1,
         timeout_s=10.0,
         action_trt_loader=_make_fake_action_trt_loader,
     )
@@ -111,13 +116,27 @@ def _make_fake_action_trt_loader(role, spec):
     return _FakeActionOrRgbTrt(role)
 
 
-def _mp_action_worker(wid, engine_path, shm_dir, spec, barrier, q):
+def _mp_action_worker(wid, engine_path, shm_dir, spec, barrier, q, **election):
+    loads = []
+
+    def make_pose():
+        loads.append("pose")
+        return _FakeVisionSession(engine_path, delay_s=0.01)
+
+    def load_trt(role, spec):
+        loads.append(role)
+        return _make_fake_action_trt_loader(role, spec)
+
+    # Race all workers at cold start, then keep the leader alive until all
+    # participants have verified their own inputs on each of the three engines.
+    barrier.wait(timeout=15.0)
     sess = open_shared_pose_session(
         engine_path,
-        session_factory=lambda: _FakeVisionSession(engine_path, delay_s=0.01),
+        session_factory=make_pose,
         shm_dir=shm_dir,
         timeout_s=15.0,
-        action_trt_loader=_make_fake_action_trt_loader,
+        action_trt_loader=load_trt,
+        **election,
     )
     try:
         sess.register_action_spec(spec)
@@ -136,13 +155,107 @@ def _mp_action_worker(wid, engine_path, shm_dir, spec, barrier, q):
             assert rta == "tensorrt_gpu" and rtr == "tensorrt_gpu"
             assert abs(float(la[5]) - (0.05 * (wid + 1) + 3.5)) < 1e-4
             assert abs(float(lr[12]) - (0.04 * (wid + 1) + 4.2)) < 1e-4
-        q.put((wid, sess.role, sess.is_action_gpu_ready()))
+        q.put((wid, sess.role, sess.is_action_gpu_ready(), tuple(loads)))
         barrier.wait(timeout=15.0)
     finally:
         sess.close()
 
 
 class SharedPoseRpcTests(unittest.TestCase):
+    def test_grouped_client_cannot_trigger_or_replace_leader_build(self):
+        with tempfile.TemporaryDirectory() as td:
+            eng = os.path.join(td, "pose.engine")
+            builds = []
+
+            def loader(role, spec):
+                builds.append(role)
+                return _FakeActionOrRgbTrt(role)
+
+            def join(worker_id):
+                return open_shared_pose_session(
+                    eng, session_factory=lambda: _FakeVisionSession(eng), timeout_s=4,
+                    group="validate", worker_id=worker_id, min_workers=2,
+                    action_trt_loader=loader,
+                )
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                sessions = list(pool.map(join, [1, 2]))
+                try:
+                    leader, = [s for s in sessions if s.role == "leader"]
+                    client, = [s for s in sessions if s.role == "client"]
+                    spec = dict(action_onnx="expected.onnx", use_tensorrt=True)
+                    pending = pool.submit(client.register_action_spec, dict(spec, action_onnx="other.onnx"))
+                    leader.register_action_spec(spec)
+                    with self.assertRaisesRegex(RuntimeError, "differs"):
+                        pending.result(timeout=3)
+                    client.register_action_spec(spec)
+                    leader._action_build_thread.join(timeout=3)
+                    self.assertTrue(leader.is_action_gpu_ready())
+                    self.assertEqual(builds, ["action126"])
+                finally:
+                    for session in sessions:
+                        session.close()
+
+    def test_grouped_leader_loss_requires_fresh_quorum_and_single_gpu(self):
+        with tempfile.TemporaryDirectory() as td:
+            eng = os.path.join(td, "pose.engine")
+            loads = []
+
+            def make_pose():
+                loads.append(threading.get_ident())
+                return _FakeVisionSession(eng)
+
+            def join(i):
+                return open_shared_pose_session(
+                    eng, group="rejoin", worker_id=i, min_workers=6, timeout_s=4,
+                    session_factory=make_pose,
+                )
+
+            with ThreadPoolExecutor(max_workers=7) as pool:
+                sessions = list(pool.map(join, range(1, 8)))
+                try:
+                    self.assertEqual(len(loads), 1)
+                    leader, = [s for s in sessions if s.role == "leader"]
+                    clients = [s for s in sessions if s.role == "client"]
+                    leader.close()
+                    frame = np.zeros((32, 32, 3), dtype=np.uint8)
+                    replies = list(pool.map(lambda s: s.infer(frame), clients))
+                    self.assertEqual(len(replies), 6)
+                    self.assertEqual(sum(s.role == "leader" for s in clients), 1)
+                    self.assertEqual(len(loads), 2)
+                finally:
+                    for session in sessions:
+                        session.close()
+
+    def test_isolation_or_duplicate_workers_never_load_gpu(self):
+        with tempfile.TemporaryDirectory() as td:
+            eng = os.path.join(td, "pose.engine")
+            loads = []
+
+            def join(worker):
+                with self.assertRaises(TimeoutError):
+                    open_shared_pose_session(
+                        eng, group="isolated", worker_id=worker, min_workers=6,
+                        timeout_s=0.5, session_factory=lambda: loads.append(worker),
+                    )
+
+            with ThreadPoolExecutor(max_workers=10) as pool:
+                list(pool.map(join, [1, 2, 3, 4, 5] * 2))
+            self.assertEqual(loads, [])
+            # A refusal must release the address for the next attempt.
+            handle = open_shared_pose_session(
+                eng, group="isolated", worker_id=1, timeout_s=1,
+                session_factory=lambda: _FakeVisionSession(eng),
+            )
+            handle.close()
+
+    def test_bind_failure_cannot_start_a_private_server(self):
+        from unittest.mock import patch
+        import errno
+        with patch("socket.socket.bind", side_effect=OSError(errno.EACCES, "denied")):
+            with self.assertRaises(PermissionError):
+                open_shared_pose_session("pose.engine", session_factory=lambda: self.fail("GPU loaded"))
+
     def test_ten_process_leader_election_exact_parity_and_single_cuda_thread(self):
         with tempfile.TemporaryDirectory() as td:
             eng = os.path.join(td, "yolo26s-pose.engine")
@@ -150,7 +263,8 @@ class SharedPoseRpcTests(unittest.TestCase):
                 fh.write(b"fake-trt-plan" * 512)
             shm = os.path.join(td, "shm")
             q = mp.Queue()
-            procs = [mp.Process(target=_mp_worker, args=(i, eng, shm, 8, q)) for i in range(10)]
+            finished = mp.Barrier(10)
+            procs = [mp.Process(target=_mp_worker, args=(i, eng, shm, 8, q, finished)) for i in range(10)]
             for p in procs:
                 p.start()
             for p in procs:
@@ -174,7 +288,8 @@ class SharedPoseRpcTests(unittest.TestCase):
                 cli = open_shared_pose_session(
                     eng,
                     session_factory=lambda: _FakeVisionSession(eng, delay_s=0.02),
-                    shm_dir=shm,
+                    shm_dir=os.path.join(td, "client-shm"),
+                    group="test-reconnect", worker_id=2, min_workers=1,
                     timeout_s=10.0,
                 )
                 try:
@@ -187,6 +302,19 @@ class SharedPoseRpcTests(unittest.TestCase):
                     o2, _ = cli.infer(frame)
                     self.assertEqual(cli.role, "leader")
                     self.assertTrue(np.allclose(o1[0], o2[0], atol=1e-4))
+                    # A promoted process must still own the original group's endpoint.
+                    replacement = open_shared_pose_session(
+                        eng, session_factory=lambda: self.fail("unexpected pose rebuild"),
+                        shm_dir=os.path.join(td, "replacement-shm"),
+                        group="test-reconnect", worker_id=3, min_workers=1,
+                        timeout_s=5.0,
+                    )
+                    try:
+                        self.assertEqual(replacement.role, "client")
+                        o3, _ = replacement.infer(frame)
+                        np.testing.assert_allclose(o3[0], o1[0], atol=1e-4)
+                    finally:
+                        replacement.close()
                 finally:
                     cli.close()
             finally:
@@ -431,7 +559,8 @@ class SharedPoseRpcTests(unittest.TestCase):
                 cli = open_shared_pose_session(
                     eng,
                     session_factory=lambda: _FakeVisionSession(eng, delay_s=0.02),
-                    shm_dir=shm,
+                    shm_dir=os.path.join(td, "client-shm"),
+                    group="test-reconnect", worker_id=2, min_workers=1,
                     timeout_s=10.0,
                     action_trt_loader=_make_fake_action_trt_loader,
                 )
@@ -490,6 +619,22 @@ class SharedPoseRpcTests(unittest.TestCase):
                     self.assertEqual((rt3, rtr3), ("tensorrt_gpu", "tensorrt_gpu"))
                     self.assertTrue(np.allclose(la1, la3, atol=1e-6))
                     self.assertTrue(np.allclose(lr1, lr3, atol=1e-6))
+                    replacement = open_shared_pose_session(
+                        eng, session_factory=lambda: self.fail("unexpected pose rebuild"),
+                        shm_dir=os.path.join(td, "replacement-shm"),
+                        group="test-reconnect", worker_id=3, min_workers=1,
+                        timeout_s=5.0,
+                    )
+                    try:
+                        self.assertEqual(replacement.role, "client")
+                        replacement.register_action_spec(spec)
+                        la4, rt4 = replacement.infer_action(blob)
+                        lr4, rtr4 = replacement.infer_rgb(rgb)
+                        self.assertEqual((rt4, rtr4), ("tensorrt_gpu", "tensorrt_gpu"))
+                        np.testing.assert_allclose(la4, la1, atol=1e-6)
+                        np.testing.assert_allclose(lr4, lr1, atol=1e-6)
+                    finally:
+                        replacement.close()
                 finally:
                     cli.close()
             finally:
@@ -564,6 +709,12 @@ class SharedPoseRpcTests(unittest.TestCase):
                 leader.close()
 
     def test_ten_process_shared_pose_action_rgb_concurrency(self):
+        self._check_ten_action_workers(isolated=False)
+
+    def test_ten_private_shm_dirs_share_one_pose_action_and_rgb_loader(self):
+        self._check_ten_action_workers(isolated=True)
+
+    def _check_ten_action_workers(self, isolated):
         with tempfile.TemporaryDirectory() as td:
             eng = os.path.join(td, "yolo26s-pose.engine")
             with open(eng, "wb") as fh:
@@ -582,16 +733,38 @@ class SharedPoseRpcTests(unittest.TestCase):
             }
             q = mp.Queue()
             barrier = mp.Barrier(10)
-            procs = [mp.Process(target=_mp_action_worker, args=(i, eng, shm, spec, barrier, q)) for i in range(10)]
+            procs = []
+            for i in range(10):
+                directory = shm
+                election = {}
+                if isolated:
+                    directory = os.path.join(td, "private-shm-%d" % i)
+                    os.mkdir(directory)
+                    election = dict(group="test-" + os.path.basename(td), worker_id=i + 1, min_workers=6)
+                procs.append(mp.Process(
+                    target=_mp_action_worker, args=(i, eng, directory, spec, barrier, q),
+                    kwargs=election,
+                ))
             for p in procs:
                 p.start()
-            for p in procs:
-                p.join(timeout=25.0)
-            self.assertTrue(all(p.exitcode == 0 for p in procs), [p.exitcode for p in procs])
-            rows = [q.get() for _ in range(10)]
+            try:
+                deadline = time.monotonic() + 25.0
+                for p in procs:
+                    p.join(timeout=max(0.0, deadline - time.monotonic()))
+                self.assertTrue(all(p.exitcode == 0 for p in procs), [p.exitcode for p in procs])
+                rows = [q.get(timeout=1.0) for _ in procs]
+            finally:
+                for p in procs:
+                    if p.is_alive():
+                        p.terminate()
+                        p.join(timeout=1.0)
+                q.close()
             self.assertEqual(sum(r[1] == "leader" for r in rows), 1)
             self.assertEqual(sum(r[1] == "client" for r in rows), 9)
             self.assertTrue(all(r[2] is True for r in rows))
+            for wid, role, _, loads in rows:
+                expected = ["pose", "action126", "rgb126"] if role == "leader" else []
+                self.assertCountEqual(loads, expected, "worker %d (%s)" % (wid, role))
 
 
 if __name__ == "__main__":

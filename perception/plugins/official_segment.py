@@ -1188,9 +1188,11 @@ class OfficialSegmentMultimodalBackend:
         else:
             self._rgb_path = None
 
+        # Only the shared leader may build engines when an RPC was supplied.
+        # A missing capability or failed registration leaves this client on ORT.
         if self._shared_rpc is not None:
             self._register_shared_action_rpc()
-        elif self._use_tensorrt:
+        elif shared_rpc is None and self._use_tensorrt:
             self._maybe_start_trt_promotion()
 
     def _resolve_rgb_meta(self) -> dict:
@@ -1238,8 +1240,6 @@ class OfficialSegmentMultimodalBackend:
             log.warning("[official126] shared action RPC register failed; falling back to local ORT: %s", error)
             self._shared_rpc = None
             self._shared_rgb_meta = None
-            if self._use_tensorrt:
-                self._maybe_start_trt_promotion()
 
     @property
     def uses_shared_rpc(self) -> bool:

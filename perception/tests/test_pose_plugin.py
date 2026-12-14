@@ -220,6 +220,48 @@ def _cold_plugin(monkeypatch, tmp_path, cfg, readings, family="jp511"):
     return plugin, events
 
 
+@pytest.mark.parametrize("member", [1, 10, 11, 20])
+def test_shared_warmup_uses_camera_group_not_instance(monkeypatch, tmp_path, member):
+    from utils import shared_pose_rpc
+    plugin, _ = _cold_plugin(monkeypatch, tmp_path, {"shared_pose_rpc": True}, [4000])
+    launches = []
+
+    def fake_open(path, **kwargs):
+        launches.append(kwargs)
+        return _FakeModel()
+
+    monkeypatch.setattr(shared_pose_rpc, "open_shared_pose_session", fake_open)
+    group = "0123456789abcdef" * 2
+    topic = "/benchmark/camera/image/pose_%s_%d" % (group, member)
+    plugin.dispatch("pose", {"action": "start", "input_topic": topic, "instance_id": "__warmup__"})
+    try:
+        assert _wait_until(lambda: "__warmup__" in plugin._nodes)
+        assert len(launches) == 1
+        assert launches[0]["group"] == group
+        assert launches[0]["worker_id"] == member
+        assert launches[0]["min_workers"] == 6
+    finally:
+        plugin.dispatch("pose", {"action": "stop"})
+
+
+def test_standalone_pose_needs_no_benchmark_peers(monkeypatch, tmp_path):
+    from utils import shared_pose_rpc
+    plugin, _ = _cold_plugin(monkeypatch, tmp_path, {"shared_pose_rpc": True}, [4000])
+    launches = []
+
+    def fake_open(path, **kwargs):
+        launches.append(kwargs)
+        return _FakeModel()
+
+    monkeypatch.setattr(shared_pose_rpc, "open_shared_pose_session", fake_open)
+    with pytest.raises(ValueError, match="worker group"):
+        plugin._ensure_model("/benchmark/camera/image/pose_bad")
+    plugin._ensure_model()
+    assert len(launches) == 1
+    assert launches[0]["min_workers"] == 1
+    assert launches[0]["group"] == ""
+
+
 def _load_lock_is_free(tmp_path):
     import fcntl
     fd = os.open(tmp_path / "pose-load", os.O_RDONLY)

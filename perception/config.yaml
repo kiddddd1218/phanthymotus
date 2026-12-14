@@ -269,19 +269,20 @@ plugins:
   # enabled-but-unwired card costs nothing. On an 8 GB Orin the binding
   # constraint is memory, not GPU time.
   pose:
-    # Share ONE TensorRT pose engine across all ten containers via /dev/shm AF_UNIX RPC:
-    # leader loads yolo26s-pose.engine once (~1.6 GiB JP5 / ~0.3 GiB JP6); the other nine
-    # workers run zero-CUDA clients (~120 MiB each), enabling 10/10 JP5 survival and ~20 FPS JP6.
+    # One GPU leader per run via a Linux abstract AF_UNIX socket. Containers can
+    # have private /dev/shm directories but must share the network namespace.
     shared_pose_rpc: true
-    # Route official126 action + RGB inference over the SAME leader GPU RPC so ONLY container 0
-    # compiles & runs 1 shared action126.engine (FP32) + 1 shared rgb126.engine (FP16) on GPU
-    # (~10 ms/flush vs ~4,500 ms CPU ORT, saving ~1.8 GiB RAM across containers 1..9 on JP5/JP6).
+    # Require a majority of the ten benchmark workers before loading CUDA.
+    # Retries from a single worker cannot satisfy this check. Standalone use
+    # outside a benchmark group can still load the engine on its own.
+    shared_pose_min_workers: 6
+    # The same elected leader serves action126 (FP32) and rgb126 (FP16).
     shared_action_rpc: true
     # Keep each stopped per-topic rclpy.Node parked and reuse it across consecutive clips on
     # the same topic (resetting all tracker/segment state), avoiding 600+ FastDDS destroy_node()
     # cycles that trigger SIGSEGV (exit 139) on ROS2 Humble JP6 and saving ~1s/clip reconnect.
     reuse_idle_nodes: true
-    # Judge workers share /dev/shm. Load one TensorRT body engine at a time.
+    # Retain local engine admission checks inside the elected container.
     serialize_engine_loads: true
     # JP5 (TensorRT 8) only; ignored on every other family. With
     # CUDA_MODULE_LOADING=LAZY + shared TRT scratch + malloc_trim inside the
@@ -324,9 +325,7 @@ plugins:
     activity_none_max_alt_prob: 0.08
     activity_none_min_alt_prob: 0.05
     activity_none_min_span_s: 1.40
-    # Single-leader GPU TensorRT promotion (paired with shared_action_rpc: true): ONLY container 0
-    # builds & deserializes 1 shared action126.engine (FP32) + 1 shared rgb126.engine (FP16) in
-    # /dev/shm on its single GPU thread, cutting flush time ~4,500 ms -> ~10 ms across all 10 pods.
+    # Only the elected leader uses its local /dev/shm TensorRT plan cache.
     activity_use_tensorrt: true
     activity_gpu_first_live_s: 0.55
     activity_gpu_first_live_fallback_s: 0.85
