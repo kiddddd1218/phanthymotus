@@ -55,16 +55,17 @@ def test_qwen3_cpu_rejected():
         Qwen3ASRAdapter("/nonexistent", "cpu", 2)
 
 
-def test_qwen3_transcribe_rich_and_digital_zero(tmp_path, monkeypatch):
+def test_qwen3_transcribe_rich_and_silence_gate(tmp_path, monkeypatch):
     worker = tmp_path / "worker"
-    log_path = tmp_path / "reqs.tsv"
-    _scripted_worker(worker, log_path, [{"ok": True, "text": "hello world", "lang": " English", "loop": False}])
+    log_path = tmp_path / "reqs.jsonl"
+    _scripted_worker(worker, log_path, [{"text": "hello world", "lang": "en", "truncated": False, "error": ""}])
     (tmp_path / "model.gguf").write_bytes(b"GGUF")
     monkeypatch.setenv("QWEN3_ASR_WORKER", str(worker))
     adapter = Qwen3ASRAdapter(str(tmp_path), "gpu", 2)
     try:
-        # Exact digital zero must skip the worker cleanly
+        # Digital zero and <-42 dBFS / <0.05 peak low-level noise must skip the worker cleanly
         assert adapter.transcribe_rich(_wav_bytes(amplitude=0), "auto") == ("", {})
+        assert adapter.transcribe_rich(_wav_bytes(amplitude=200), "auto") == ("", {})
         assert not log_path.exists()
         text, tags = adapter.transcribe_rich(_wav_bytes(amplitude=5000), "auto")
     finally:
@@ -72,19 +73,19 @@ def test_qwen3_transcribe_rich_and_digital_zero(tmp_path, monkeypatch):
     assert text == "hello world"
     assert tags == {"lang": "en"}
     assert adapter.last_language == "en"
-    cols = log_path.read_text().strip().split("\t")
-    assert cols[1] == "0" and cols[10] == "1" and cols[12] == "1"
+    req = json.loads(log_path.read_text().strip())
+    assert "audio" in req and "language" not in req
 
 
 def test_qwen3_native_none_returns_empty(tmp_path, monkeypatch):
     worker = tmp_path / "worker"
-    log_path = tmp_path / "reqs.tsv"
-    _scripted_worker(worker, log_path, [{"ok": True, "text": "", "lang": " None", "loop": False}])
+    log_path = tmp_path / "reqs.jsonl"
+    _scripted_worker(worker, log_path, [{"text": "", "lang": "None", "truncated": False, "error": ""}])
     (tmp_path / "model.gguf").write_bytes(b"GGUF")
     monkeypatch.setenv("QWEN3_ASR_WORKER", str(worker))
     adapter = Qwen3ASRAdapter(str(tmp_path), "gpu", 2)
     try:
-        text, tags = adapter.transcribe_rich(_wav_bytes(amplitude=200), "auto")
+        text, tags = adapter.transcribe_rich(_wav_bytes(amplitude=5000), "auto")
     finally:
         adapter.close()
     assert text == ""
@@ -94,7 +95,7 @@ def test_qwen3_native_none_returns_empty(tmp_path, monkeypatch):
 
 def test_qwen3_cuda_fail_closed(tmp_path, monkeypatch):
     worker = tmp_path / "worker"
-    log_path = tmp_path / "reqs.tsv"
+    log_path = tmp_path / "reqs.jsonl"
     _scripted_worker(worker, log_path, [], ready={"ready": True, "gpu": False, "load_s": 0.01})
     (tmp_path / "model.gguf").write_bytes(b"GGUF")
     monkeypatch.setenv("QWEN3_ASR_WORKER", str(worker))
@@ -108,14 +109,15 @@ def test_qwen3_cuda_fail_closed(tmp_path, monkeypatch):
 
 def test_qwen3_loop_and_echo_retry_clears_context(tmp_path, monkeypatch):
     worker = tmp_path / "worker"
-    log_path = tmp_path / "reqs.tsv"
+    log_path = tmp_path / "reqs.jsonl"
     replies = [
-        {"ok": True, "text": "電圧5555555555555555", "lang": " Japanese", "loop": True},
-        {"ok": True, "text": "電圧5Vです。", "lang": " Japanese", "loop": False},
+        {"text": "電圧5555555555555555", "lang": "ja", "truncated": True, "error": ""},
+        {"text": "電圧5Vです。", "lang": "ja", "truncated": False, "error": ""},
     ]
     _scripted_worker(worker, log_path, replies)
     (tmp_path / "model.gguf").write_bytes(b"GGUF")
     monkeypatch.setenv("QWEN3_ASR_WORKER", str(worker))
+    monkeypatch.setenv("QWEN3_CONTEXT_PROMPT", "4Paradigm, HAMi")
     adapter = Qwen3ASRAdapter(str(tmp_path), "gpu", 2)
     try:
         text, tags = adapter.transcribe_rich(_wav_bytes(seconds=2.0, amplitude=5000), "auto")
@@ -123,28 +125,28 @@ def test_qwen3_loop_and_echo_retry_clears_context(tmp_path, monkeypatch):
         adapter.close()
     assert text == "電圧5Vです。"
     assert tags == {"lang": "ja"}
-    lines = log_path.read_text().strip().splitlines()
-    assert len(lines) == 2
-    c1, c2 = lines[0].split("\t"), lines[1].split("\t")
-    assert c1[4] != "" and c1[5] == "1.0"
-    assert c2[1] == "10769" and c2[4] == "" and c2[5] == "1.18" and c2[7] == "0.0"
+    reqs = [json.loads(ln) for ln in log_path.read_text().strip().splitlines()]
+    assert len(reqs) == 2
+    assert reqs[0].get("prompt") == "4Paradigm, HAMi"
+    assert reqs[1].get("language") == "ja" and "prompt" not in reqs[1]
 
 
-def test_qwen3_fixed_language_disables_lid_rescue(tmp_path, monkeypatch):
+def test_qwen3_bcp47_and_fixed_language_fallback(tmp_path, monkeypatch):
     worker = tmp_path / "worker"
-    log_path = tmp_path / "reqs.tsv"
-    _scripted_worker(worker, log_path, [{"ok": True, "text": "Привет", "lang": " Russian", "loop": False}])
+    log_path = tmp_path / "reqs.jsonl"
+    # Fixed-language worker returns lang="" -> adapter must preserve normalized "fr"
+    _scripted_worker(worker, log_path, [{"text": "Bonjour", "lang": "", "truncated": False, "error": ""}])
     (tmp_path / "model.gguf").write_bytes(b"GGUF")
     monkeypatch.setenv("QWEN3_ASR_WORKER", str(worker))
     adapter = Qwen3ASRAdapter(str(tmp_path), "gpu", 2)
     try:
-        text, tags = adapter.transcribe_rich(_wav_bytes(amplitude=5000), "ru")
+        text, tags = adapter.transcribe_rich(_wav_bytes(amplitude=5000), "fr-FR")
     finally:
         adapter.close()
-    assert text == "Привет"
-    assert tags == {"lang": "ru"}
-    cols = log_path.read_text().strip().split("\t")
-    assert cols[1] == "8522" and cols[7] == "0.0"
+    assert text == "Bonjour"
+    assert tags == {"lang": "fr"}
+    req = json.loads(log_path.read_text().strip())
+    assert req.get("language") == "fr"
 
 
 def test_echo_and_cycle_loop_detector():

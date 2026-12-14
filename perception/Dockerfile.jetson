@@ -725,15 +725,14 @@ RUN if [ "${TURBO_Q5}" = "1" ]; then \
     fi
 ENV LD_LIBRARY_PATH="/opt/whisper-turbo/lib:${LD_LIBRARY_PATH}"
 
-# Single-model Qwen3-ASR-1.7B Q5_0 profile, layered on the icefall release above
-# (that release supplies the numeric FST grammar). The pinned JuiceFS HTTP release
-# contains the prebuilt GGML CUDA libraries/headers for both JetPack lines and the
-# fine-tuned Q5_0 GGUF model; build_worker.sh compiles qwen3_asr_worker with g++
-# (C++17, no nvcc needed in the runtime image).
+# Single-model Qwen3-ASR-0.6B Q5_K_M fast profile (patched transcribe.cpp,
+# ggml 1.1.0, Fast-LID8, <|endoftext|> EOS fix, 616 MB), layered on the icefall
+# release above (for numeric FST grammar). Prebuilt aarch64 sm_87 static worker
+# binaries + wrappers are pinned in the JuiceFS HTTP release (no compile step needed).
 ARG QWEN3_ASR=1
 ARG QWEN3_RELEASE_BASE=http://172.28.4.81:34567/wangxinghong/asr/releases
-ARG QWEN3_RELEASE_REVISION=v12-qwen3-06b-20261209-r1
-ARG QWEN3_MANIFEST_SHA256=e47b57fcc3b753c63906c8ca595504aeee7623b3f9aae8a8fe95b434e7c6852f
+ARG QWEN3_RELEASE_REVISION=v13-qwen3-06b-fast-20261214-r1
+ARG QWEN3_MANIFEST_SHA256=5c43e2b4fd0c86c8b9ec6cb33d57910db4e6281ce3aa9f4c1e67f0447b38a4a1
 COPY perception/utils/install_qwen3_asr.py /tmp/install_qwen3_asr.py
 COPY perception/native/qwen3-asr/ /work/native/qwen3-asr/
 RUN if [ "${QWEN3_ASR}" = "1" ]; then \
@@ -742,24 +741,27 @@ RUN if [ "${QWEN3_ASR}" = "1" ]; then \
         --revision "${QWEN3_RELEASE_REVISION}" \
         --manifest-sha256 "${QWEN3_MANIFEST_SHA256}" \
         --jp "${JP_VERSION}" && \
-      if ! command -v g++ >/dev/null; then \
-        mv /usr/sbin/ldconfig /usr/sbin/ldconfig.real && \
-        printf '#!/bin/sh\nexit 0\n' > /usr/sbin/ldconfig && chmod +x /usr/sbin/ldconfig && \
-        apt-get update && apt-get install -y --no-install-recommends g++ && \
-        mv -f /usr/sbin/ldconfig.real /usr/sbin/ldconfig && \
-        { ldconfig || true; } && rm -rf /var/lib/apt/lists/*; \
+      if [ ! -x /opt/qwen3-asr/bin/qwen3_asr_worker.native ]; then \
+        if ! command -v g++ >/dev/null; then \
+          mv /usr/sbin/ldconfig /usr/sbin/ldconfig.real && \
+          printf '#!/bin/sh\nexit 0\n' > /usr/sbin/ldconfig && chmod +x /usr/sbin/ldconfig && \
+          apt-get update && apt-get install -y --no-install-recommends g++ && \
+          mv -f /usr/sbin/ldconfig.real /usr/sbin/ldconfig && \
+          { ldconfig || true; } && rm -rf /var/lib/apt/lists/*; \
+        fi && \
+        mkdir -p /opt/qwen3-asr/bin && \
+        WORKER_OUT="/opt/qwen3-asr/bin/qwen3_asr_worker" && \
+        if [ "${JP_VERSION}" = "511" ]; then \
+          WORKER_OUT="/opt/qwen3-asr/bin/qwen3_asr_worker.native"; \
+        fi && \
+        sh /work/native/qwen3-asr/build_worker.sh \
+          /opt/qwen3-asr/include /opt/qwen3-asr/lib "${WORKER_OUT}" -DQWEN3_GGML_095; \
       fi && \
-      mkdir -p /opt/qwen3-asr/bin && \
-      WORKER_OUT="/opt/qwen3-asr/bin/qwen3_asr_worker" && \
-      if [ "${JP_VERSION}" = "511" ]; then \
-        WORKER_OUT="/opt/qwen3-asr/bin/qwen3_asr_worker.native"; \
-      fi && \
-      sh /work/native/qwen3-asr/build_worker.sh \
-        /opt/qwen3-asr/include /opt/qwen3-asr/lib "${WORKER_OUT}" -DQWEN3_GGML_095 && \
-      chmod +x /opt/qwen3-asr/bin/qwen3_asr_worker "${WORKER_OUT}" && \
+      chmod +x /opt/qwen3-asr/bin/qwen3_asr_worker /opt/qwen3-asr/bin/qwen3_asr_worker.native && \
       python3 -c "import yaml; p='/work/config.yaml'; cfg=yaml.safe_load(open(p)); [v.update(enabled=(k=='asr')) for k,v in cfg['plugins'].items() if isinstance(v,dict)]; a=cfg['plugins']['asr']; a.update(asr_model='qwen3-asr-q5', model_dir='/opt/asr-models/qwen3-asr', device='gpu', num_threads=2, language='auto', warmup=False, save_vad_segments=False); a['vad'].update(silence_ms=700, pre_roll_ms=250); a['kws']['trigger_mode']='vad'; yaml.safe_dump(cfg, open(p,'w'), allow_unicode=True, sort_keys=False)"; \
     fi
 ENV LD_LIBRARY_PATH="/opt/qwen3-asr/lib:${LD_LIBRARY_PATH}"
+ENV CUDA_MODULE_LOADING=LAZY
 
 
 # The existing Chinese recipe needs the prefix-enabled runtime for each ABI.

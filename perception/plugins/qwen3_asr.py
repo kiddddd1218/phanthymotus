@@ -1,16 +1,16 @@
-"""Qwen3-ASR-1.7B Q5_0 adapter for the ASR plugin.
+"""Qwen3-ASR-0.6B Q5_K_M adapter for the ASR plugin (accelerated transcribe.cpp backend).
 
-One persistent pure-C++/CUDA qwen3_asr_worker process holds the GGUF model
-(shared CUDA backend, single scheduler, FP16 KV cache, native 8-language + None
-no-speech LID with RMS guard, logprob-gated top-2 LID rescue, and optional beam search).
+One persistent pure-C++/CUDA asr_fast_worker process holds the GGUF model
+(ggml 1.1.0, FlashAttention, dynamic KV cache starting at 512, Fast-LID 8-lang+None
+mask, <|endoftext|> early silence stop, and pre-inference -42 dBFS silence gate).
 """
 from __future__ import annotations
 
 import atexit
-import ctypes.util
 import io
 import json
 import logging
+import math
 import os
 import re
 import select
@@ -35,15 +35,25 @@ LANGUAGES = ("zh", "en", "ja", "th", "ru", "fr", "de", "es")
 LANG_NAME_TO_CODE = {
     "chinese": "zh", "english": "en", "japanese": "ja", "thai": "th",
     "russian": "ru", "french": "fr", "german": "de", "spanish": "es", "none": "none",
-}
-CODE_TO_LANG_TID = {
-    "zh": 8453, "en": 6364, "ja": 10769, "th": 26392,
-    "ru": 8522, "fr": 8585, "de": 5938, "es": 15154,
+    "zh": "zh", "en": "en", "ja": "ja", "th": "th",
+    "ru": "ru", "fr": "fr", "de": "de", "es": "es",
 }
 CALL_TIMEOUT_S = 130.0
 LOAD_TIMEOUT_S = 60.0
 SAMPLE_RATE = 16000
 MAX_AUDIO_SAMPLES = SAMPLE_RATE * 600  # 10 min cap
+SILENCE_RMS_DBFS = -42.0
+SILENCE_PEAK_NORM = 0.05
+
+
+def _normalize_lang(language: str | None) -> str:
+    raw = (language or "").strip().lower()
+    if not raw or raw == "auto":
+        return ""
+    if raw in LANG_NAME_TO_CODE:
+        return LANG_NAME_TO_CODE[raw]
+    primary = re.split(r"[-_]", raw, maxsplit=1)[0]
+    return LANG_NAME_TO_CODE.get(primary, "")
 
 # Pre-encoded Qwen3-ASR company + AI/ML infrastructure biasing context (139 tokens).
 # Keeps zero runtime dependency on transformers/tokenizers inside Jetson containers.
@@ -131,16 +141,14 @@ class Qwen3ASRAdapter:
         self._model = self._root / "model.gguf"
         self._worker = Path(os.environ.get("QWEN3_ASR_WORKER", DEFAULT_WORKER))
         self._num_threads = max(1, int(num_threads))
+        self._n_ctx = int(os.environ.get("QWEN3_N_CTX", "2048"))
         self._silence_peak_thold = silence_peak_thold
+        self._silence_gate = os.environ.get("QWEN3_SILENCE_GATE", "1") != "0"
+        self._silence_rms_dbfs = float(os.environ.get("QWEN3_SILENCE_RMS_DBFS", str(SILENCE_RMS_DBFS)))
+        self._silence_peak_norm = float(os.environ.get("QWEN3_SILENCE_PEAK", str(SILENCE_PEAK_NORM)))
         self._en_scale = float(os.environ.get("QWEN3_EN_SCALE", "0.25"))
         self._en_min_p2 = float(os.environ.get("QWEN3_EN_MIN_P2", "0.10"))
-        self._lid_rescue_p1 = float(os.environ.get("QWEN3_LID_RESCUE_P1", "0.80"))
-        self._lid_rescue_p2 = float(os.environ.get("QWEN3_LID_RESCUE_P2", "0.08"))
-        self._lid_rescue_margin = float(os.environ.get("QWEN3_LID_RESCUE_MARGIN", "0.05"))
-        self._num_beams = int(os.environ.get("QWEN3_NUM_BEAMS", "1"))
-        self._length_penalty = float(os.environ.get("QWEN3_LENGTH_PENALTY", "1.05"))
-        self._beam_skip_thai = int(os.environ.get("QWEN3_BEAM_SKIP_THAI", "1"))
-        self._context_tokens = os.environ.get("QWEN3_CONTEXT_TOKENS", DEFAULT_CONTEXT_TOKENS)
+        self._context_prompt = os.environ.get("QWEN3_CONTEXT_PROMPT", "").strip()
         self._lock = threading.RLock()
         self._process = None
         self._read_buf = b""
@@ -245,14 +253,20 @@ class Qwen3ASRAdapter:
         env = dict(os.environ)
         env.setdefault("CUDA_CACHE_PATH", "/tmp/qwen3-asr")
         env.setdefault("CUDA_MODULE_LOADING", "LAZY")
-        preload = [item for item in env.get("LD_PRELOAD", "").split() if item]
-        libcuda = ctypes.util.find_library("cuda")
-        if libcuda and libcuda not in preload:
-            preload.append(libcuda)
-        if preload:
-            env["LD_PRELOAD"] = " ".join(preload)
+        env.setdefault("GGML_CUDA_DISABLE_GRAPHS", "1")
+        env.setdefault("QWEN3_FAST_LID", "1")
+        env.setdefault("QWEN3_LID8", "1")
+        env.setdefault("QWEN3_MIN_KV", "512")
+        env.setdefault("QWEN3_EN_SCALE", str(self._en_scale))
+        env.setdefault("QWEN3_EN_MIN_P2", str(self._en_min_p2))
         proc = subprocess.Popen(
-            [str(self._worker), str(self._model), str(self._num_threads)],
+            [
+                str(self._worker),
+                str(self._model),
+                "--n-ctx", str(self._n_ctx),
+                "--threads", str(self._num_threads),
+                "--backend", "cuda",
+            ],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             bufsize=0, env=env,
         )
@@ -279,20 +293,18 @@ class Qwen3ASRAdapter:
     def _call_worker(
         self,
         wav_path: str,
-        force_tid: int,
-        ctx_tokens: str,
-        rep_penalty: float,
-        rescue_p1: float,
-        num_beams: int,
+        language: str,
+        prompt: str,
         timeout: float,
     ) -> dict:
         if timeout <= 0:
             raise TimeoutError("qwen3-asr packet deadline exhausted")
-        line = (
-            f"{wav_path}\t{force_tid}\t{self._en_scale}\t{self._en_min_p2}\t{ctx_tokens}"
-            f"\t{rep_penalty}\t0.0\t{rescue_p1}\t{self._lid_rescue_p2}\t{self._lid_rescue_margin}"
-            f"\t{num_beams}\t{self._length_penalty}\t{self._beam_skip_thai}\n"
-        )
+        payload = {"audio": wav_path}
+        if language:
+            payload["language"] = language
+        if prompt:
+            payload["prompt"] = prompt
+        line = json.dumps(payload, ensure_ascii=False) + "\n"
         try:
             self._process.stdin.write(line.encode("utf-8"))
             self._process.stdin.flush()
@@ -300,9 +312,27 @@ class Qwen3ASRAdapter:
         except (TimeoutError, OSError, RuntimeError):
             self.close(immediate=True)
             raise
-        if not reply.get("ok"):
-            raise RuntimeError("qwen3-asr worker error: " + str(reply.get("err") or reply))
+        if reply.get("error"):
+            raise RuntimeError("qwen3-asr worker error: " + str(reply["error"]))
         return reply
+
+    def _is_silent(self, samples: np.ndarray) -> bool:
+        if not samples.size:
+            return True
+        peak = int(np.max(np.abs(samples)))
+        min_peak = 16
+        if self._silence_peak_thold is not None:
+            min_peak = max(min_peak, int(round(self._silence_peak_thold * 32767.0)))
+        if peak < min_peak:
+            return True
+        if self._silence_gate:
+            peak_norm = peak / 32768.0
+            if peak_norm < self._silence_peak_norm:
+                rms = math.sqrt(float(np.mean(samples.astype(np.float64) ** 2))) / 32768.0
+                rms_dbfs = 20.0 * math.log10(max(rms, 1e-9))
+                if rms_dbfs < self._silence_rms_dbfs:
+                    return True
+        return False
 
     def _transcribe(self, wav_bytes: bytes, language: str) -> tuple[str, str]:
         with wave.open(io.BytesIO(wav_bytes), "rb") as audio:
@@ -318,18 +348,15 @@ class Qwen3ASRAdapter:
             return "", ""
 
         samples = np.frombuffer(pcm, dtype="<i2")
-        peak = int(np.max(np.abs(samples))) if samples.size else 0
-        min_peak = 16
-        if self._silence_peak_thold is not None:
-            min_peak = max(min_peak, int(round(self._silence_peak_thold * 32767.0)))
-        if peak < min_peak:
+        if self._is_silent(samples):
             self.last_language = None
             self.last_language_probability = None
             return "", ""
 
         dur_s = len(pcm) / float(SAMPLE_RATE * 2)
-        lang_arg = (language or "auto").strip().lower()
-        force_tid = CODE_TO_LANG_TID.get(lang_arg, 0) if lang_arg in LANGUAGES else 0
+        lang_arg = _normalize_lang(language)
+        if lang_arg not in LANGUAGES:
+            lang_arg = ""
 
         handle, path = tempfile.mkstemp(prefix="qwen3-asr-", suffix=".wav")
         os.close(handle)
@@ -343,13 +370,10 @@ class Qwen3ASRAdapter:
                 self._start(timeout=LOAD_TIMEOUT_S)
                 packet_deadline = time.monotonic() + CALL_TIMEOUT_S
                 reply = self._call_worker(
-                    path, force_tid, self._context_tokens, 1.0,
-                    self._lid_rescue_p1 if force_tid == 0 else 0.0,
-                    self._num_beams,
+                    path, lang_arg, self._context_prompt,
                     timeout=packet_deadline - time.monotonic(),
                 )
-                raw_lang = str(reply.get("lang") or "").strip().lower()
-                detected = LANG_NAME_TO_CODE.get(raw_lang, "")
+                detected = _normalize_lang(str(reply.get("lang") or ""))
                 if not detected and lang_arg in LANGUAGES:
                     detected = lang_arg
                 if detected == "none":
@@ -357,13 +381,13 @@ class Qwen3ASRAdapter:
                     self.last_language_probability = None
                     return "", ""
                 text = str(reply.get("text") or "").strip()
-                if reply.get("loop") or _is_echo_or_loop(text, dur_s):
+                if (reply.get("truncated") or _is_echo_or_loop(text, dur_s)) and self._context_prompt:
                     remaining = packet_deadline - time.monotonic()
                     if remaining > 1.0:
-                        retry_tid = CODE_TO_LANG_TID.get(detected, force_tid)
                         try:
                             reply2 = self._call_worker(
-                                path, retry_tid, "", 1.18, 0.0, self._num_beams, timeout=remaining,
+                                path, detected if detected in LANGUAGES else lang_arg, "",
+                                timeout=remaining,
                             )
                             text2 = str(reply2.get("text") or "").strip()
                             if text2 or not text:

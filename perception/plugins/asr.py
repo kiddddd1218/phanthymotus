@@ -1769,13 +1769,16 @@ class _ASRNode(Node):
         self._worker_thread.start()
         self.state = "starting"
         log.info("[asr] waiting for first audio chunk...")
-        # Block until first audio chunk arrives or stop() cancels (timeout to avoid infinite hang)
-        got_chunk = self._first_chunk_event.wait(timeout=10)
+        # Block briefly until first audio chunk arrives or stop() cancels.
+        # Keep default short (0.5s) so offline/Darvin evaluators that call start()
+        # before streaming ROS2 AudioChunks do not burn 10s of idle wait per case.
+        first_chunk_wait = float(os.environ.get("ASR_FIRST_CHUNK_WAIT_S", "0.5"))
+        got_chunk = self._first_chunk_event.wait(timeout=first_chunk_wait)
         if self._stop_event.is_set():
             self.state = "idle"
             return {"state": "idle"}
         if not got_chunk:
-            log.warning("[asr] timeout waiting for first audio chunk (10s), starting anyway")
+            log.debug("[asr] no audio chunk within %.2fs, starting anyway", first_chunk_wait)
         # Wait for worker to finish initialization (IPA precompute etc.)
         self._worker_ready.wait(timeout=5)
         if self.state == "error":

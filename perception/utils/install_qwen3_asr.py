@@ -127,9 +127,12 @@ def main() -> int:
 
     files = {item["path"]: item for item in manifest["files"]}
     destination = Path(args.destination)
-    wanted = [path for path in files if path.startswith(f"jp{args.jp}/")]
+    wanted = sorted(path for path in files if path.startswith(f"jp{args.jp}/"))
     wanted += sorted(path for path in files if path.startswith("include/"))
-    wanted.append("model/qwen3-asr-1.7b-q5_0.gguf")
+    model_paths = sorted(path for path in files if path.startswith("model/") and path.endswith(".gguf"))
+    if not model_paths:
+        raise RuntimeError("release manifest has no model/*.gguf entry")
+    wanted.append(model_paths[0])
     for relative in wanted:
         item = files.get(relative)
         if item is None:
@@ -145,7 +148,8 @@ def main() -> int:
         fetch(file_url, target, item["size"], item["sha256"], direct=_is_direct_url(file_url))
         if relative.startswith(f"jp{args.jp}/bin/"):
             target.chmod(0o755)
-    make_symlinks(destination / "lib")
+    if (destination / "lib").is_dir():
+        make_symlinks(destination / "lib")
     for package in packages:
         archive = Path("/tmp/qwen3-cuda-runtime") / package["filename"]
         pkg_url = package["url"]
