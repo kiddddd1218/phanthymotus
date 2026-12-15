@@ -757,6 +757,7 @@ RUN if [ "${QWEN3_ASR}" = "1" ]; then \
         sh /work/native/qwen3-asr/build_worker.sh \
           /opt/qwen3-asr/include /opt/qwen3-asr/lib "${WORKER_OUT}" -DQWEN3_GGML_095; \
       fi && \
+      sed -i "/GGML_CUDA_DISABLE_GRAPHS/d" /opt/qwen3-asr/bin/qwen3_asr_worker && \
       chmod +x /opt/qwen3-asr/bin/qwen3_asr_worker /opt/qwen3-asr/bin/qwen3_asr_worker.native && \
       python3 -c "import yaml; p='/work/config.yaml'; cfg=yaml.safe_load(open(p)); [v.update(enabled=(k=='asr')) for k,v in cfg['plugins'].items() if isinstance(v,dict)]; a=cfg['plugins']['asr']; a.update(asr_model='qwen3-asr-q5', model_dir='/opt/asr-models/qwen3-asr', device='gpu', num_threads=2, language='auto', warmup=False, save_vad_segments=False); a['vad'].update(silence_ms=700, pre_roll_ms=250); a['kws']['trigger_mode']='vad'; yaml.safe_dump(cfg, open(p,'w'), allow_unicode=True, sort_keys=False)"; \
     fi

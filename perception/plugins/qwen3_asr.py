@@ -253,7 +253,7 @@ class Qwen3ASRAdapter:
         env = dict(os.environ)
         env.setdefault("CUDA_CACHE_PATH", "/tmp/qwen3-asr")
         env.setdefault("CUDA_MODULE_LOADING", "LAZY")
-        env.setdefault("GGML_CUDA_DISABLE_GRAPHS", "1")
+        env.pop("GGML_CUDA_DISABLE_GRAPHS", None)
         env.setdefault("QWEN3_FAST_LID", "1")
         env.setdefault("QWEN3_LID8", "1")
         env.setdefault("QWEN3_MIN_KV", "512")

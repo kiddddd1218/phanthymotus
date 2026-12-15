@@ -176,3 +176,27 @@ def test_installer_jp511_requires_cuda_compat(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["install_qwen3_asr.py", "--base-url", "http://127.0.0.1:9", "--revision", "r1", "--jp", "511"])
     with pytest.raises(RuntimeError, match="cuda_runtime_packages.jp511"):
         inst.main()
+
+
+def test_qwen3_cgraph_on_unsets_disable_graphs(tmp_path, monkeypatch):
+    worker = tmp_path / "worker"
+    env_dump = tmp_path / "env.txt"
+    worker.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        f"open({str(env_dump)!r}, \"w\").write(str(\"GGML_CUDA_DISABLE_GRAPHS\" in os.environ))\n"
+        "print(json.dumps({\"ready\": True, \"gpu\": True, \"load_s\": 0.01}), flush=True)\n"
+        "for _ in sys.stdin:\n"
+        "    print(json.dumps({\"text\": \"ok\", \"lang\": \"en\", \"truncated\": False, \"error\": \"\"}), flush=True)\n",
+        encoding="utf-8",
+    )
+    worker.chmod(0o755)
+    (tmp_path / "model.gguf").write_bytes(b"GGUF")
+    monkeypatch.setenv("QWEN3_ASR_WORKER", str(worker))
+    monkeypatch.setenv("GGML_CUDA_DISABLE_GRAPHS", "1")
+    adapter = Qwen3ASRAdapter(str(tmp_path), "gpu", 2)
+    try:
+        assert adapter.transcribe(_wav_bytes(amplitude=5000), "auto") == "ok"
+    finally:
+        adapter.close()
+    assert env_dump.read_text() == "False"
