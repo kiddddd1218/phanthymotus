@@ -856,6 +856,65 @@ class OfficialSegmentTests(unittest.TestCase):
         rpc.register_action_spec.assert_called_once()
         rpc.infer_action.assert_not_called()
 
+    def test_shared_gpu_rgb_only_keeps_action_on_cold_start_loss_and_quiet(self):
+        rgb = self.root / "rgb.onnx"
+        rgb.write_bytes(b"fake-rgb")
+        path = self.root / "artifact.json"
+        manifest = json.loads(path.read_text())
+        manifest["rgb_engine"] = {
+            "kind": "onnx_cpu", "file": rgb.name, "sha256": file_hash(rgb),
+            "crop_hw": 32, "views": [3, 3, 2],
+        }
+        path.write_text(json.dumps(manifest))
+        kp = np.full((1, 17, 3), 200.0, dtype=np.float32)
+        kp[0, :, 2] = 0.9
+        image = np.zeros((32, 32, 3), dtype=np.uint8)
+        records = [[n * 0.1, n * 0.1, np.array([[100, 100, 300, 400]], np.float32),
+                    np.array([0.95], np.float32), kp, (480, 640), (image, image, image, 0), {0: 1}]
+                   for n in range(6)]
+        action = OfficialActionBackend(manifest_path=path)
+        rpc = Mock()
+        rpc.is_rgb_gpu_ready.return_value = False
+        rpc.infer_action.return_value = (_FakeBodyEngine().logits, "onnx_cpu")
+        rpc.infer_rgb.side_effect = AssertionError("No shared CPU RGB inference")
+        backend = OfficialSegmentMultimodalBackend(
+            action, use_tensorrt=True, shared_rpc=rpc, shared_rgb_gpu_only=True)
+        self.assertTrue(backend.has_rgb)
+        self.assertEqual(backend.crop_hw, 0)
+        with patch("plugins.official_segment.build_rgb_tensor_from_patches") as assemble:
+            for trigger in ("live_segment_ske", "live_segment", "continuous_fallback", "quiet_confirm", "stop_flush"):
+                result = backend.recognize_segment(records, trigger=trigger)
+                self.assertIsNotNone(result["activity"])
+                self.assertFalse(result["evidence"]["rgb_used"])
+                self.assertEqual(result["evidence"]["trigger"], trigger)
+            assemble.assert_not_called()
+        rpc.infer_rgb_if_ready.assert_not_called()
+        rpc.is_rgb_gpu_ready.return_value = True
+        self.assertEqual(backend.crop_hw, 32)
+        # A mixed CPU action / GPU RGB configuration can refine a later verdict.
+        rpc.infer_rgb_if_ready.return_value = (_FakeRgbEngine().logits, "tensorrt_gpu")
+        backend.recognize_segment(records, trigger="live_segment_ske")
+        rpc.infer_rgb_if_ready.assert_not_called()
+        result = backend.recognize_segment(records, trigger="quiet_confirm")
+        self.assertTrue(result["evidence"]["rgb_used"])
+        rpc.infer_rgb_if_ready.return_value = None
+        rpc.infer_action.return_value = (_FakeBodyEngine().logits, "tensorrt_gpu")
+        result = backend.recognize_segment(records, trigger="live_segment")
+        self.assertIsNotNone(result["activity"])
+        self.assertFalse(result["evidence"]["rgb_used"])
+        rpc.infer_rgb.assert_not_called()
+
+        # Registration failure must not warm up or invoke a local RGB model.
+        rpc.register_action_spec.side_effect = ConnectionError("peer lost")
+        with patch("plugins.official_action._OnnxEngine", return_value=_FakeBodyEngine()), \
+             patch("plugins.official_segment._RgbOnnxEngine", side_effect=AssertionError("local RGB")):
+            fallback = OfficialSegmentMultimodalBackend(
+                action, use_tensorrt=True, shared_rpc=rpc, shared_rgb_gpu_only=True)
+            self.assertFalse(fallback.has_rgb)
+            self.assertEqual(fallback.crop_hw, 0)
+            result = fallback.recognize_segment(records, trigger="quiet_confirm")
+            self.assertEqual(result["evidence"]["rgb_runtime"], "none")
+
     def test_v11_trt_promotion_and_runtime_fallback_to_cpu_ort(self):
         import os
         from plugins.trt_action_cache import (
@@ -1127,7 +1186,7 @@ class OfficialSegmentTests(unittest.TestCase):
         # 1. TRT admission floors, workspace-scoped cache key, & OOM signal cooldown
         self.assertEqual(
             (tac.BUILD_MIN_AVAIL_MIB, tac.LOAD_MIN_AVAIL_MIB, tac.ADMISSION_RETRY_S, tac.VERIFY_REV),
-            (960, 512, 20.0, "v3_ws64"),
+            (960, 512, 20.0, "v4_fold_ws64"),
         )
         # Parent must write shared .failed.json under build lock when isolated builder is SIGKILLed (-9)
         shm_oom = self.root / "shm_oom"
@@ -2367,7 +2426,9 @@ class OfficialSegmentTests(unittest.TestCase):
         self.assertGreaterEqual(cfg_yaml["activity_segment_pause_s"], 0.25)
         self.assertTrue(cfg_yaml["activity_suppress_live_none"])
         self.assertEqual(cfg_yaml["activity_none_score_cap"], 0.12)
-        self.assertFalse(cfg_yaml["activity_cpu_first_live_ske"])
+        self.assertTrue(cfg_yaml["activity_cpu_first_live_ske"])
+        self.assertEqual(cfg_yaml["activity_first_live_s"], 0.35)
+        self.assertEqual(cfg_yaml["activity_first_live_fallback_s"], 0.85)
         self.assertTrue(cfg_yaml["activity_use_tensorrt"])
         self.assertEqual(cfg_yaml["max_stream_fps"], 20)
 

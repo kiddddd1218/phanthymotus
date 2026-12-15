@@ -1082,6 +1082,7 @@ class OfficialSegmentMultimodalBackend:
         serialize_trt_loads: bool = True,
         onnx_session_cache=None,
         shared_rpc=None,
+        shared_rgb_gpu_only: bool = False,
         none_min_prob: float = 0.0,
         none_max_alt_prob: float = 1.0,
         none_min_alt_prob: float = 0.0,
@@ -1125,6 +1126,9 @@ class OfficialSegmentMultimodalBackend:
         self.last_error: Optional[str] = None
         self._onnx_session_cache = onnx_session_cache
         self._use_tensorrt = bool(use_tensorrt)
+        # Keep the shared live stream independent of slow CPU RGB inference,
+        # even if registration fails and this worker falls back to local action.
+        self._shared_rgb_gpu_only = bool(shared_rgb_gpu_only)
         self._serialize_trt_loads = bool(serialize_trt_loads)
         self._trt_mgr = None
         self._trt_key = None
@@ -1233,6 +1237,7 @@ class OfficialSegmentMultimodalBackend:
             "action_shape": [int(x) for x in manifest.get("input_shape", [1, 2, 100, 17, 3])],
             "rgb_meta": rgb_meta,
             "use_tensorrt": bool(self._use_tensorrt),
+            "preload_cpu_action": self._shared_rgb_gpu_only,
         }
         try:
             self._shared_rpc.register_action_spec(spec)
@@ -1320,6 +1325,8 @@ class OfficialSegmentMultimodalBackend:
 
     @property
     def crop_hw(self) -> int:
+        if self._shared_rgb_gpu_only and not self._shared_rgb_ready():
+            return 0
         with self._cpu_lock:
             rgb_eng = self._rgb_engine
         if rgb_eng is not None:
@@ -1330,8 +1337,16 @@ class OfficialSegmentMultimodalBackend:
 
     @property
     def has_rgb(self) -> bool:
+        # Patch capacity is chosen once per node. Keep it across promotion
+        # while crop_hw controls whether to spend time on each incoming frame.
+        if self._shared_rgb_gpu_only:
+            return self._shared_rpc is not None and self._shared_rgb_meta is not None
         with self._cpu_lock:
             return self._rgb_engine is not None or self._rgb_path is not None
+
+    def _shared_rgb_ready(self) -> bool:
+        ready = getattr(self._shared_rpc, "is_rgb_gpu_ready", None)
+        return bool(self._shared_rgb_meta and ready is not None and ready())
 
     def _ensure_rgb_engine(self) -> Optional[_RgbOnnxEngine]:
         with self._cpu_lock:
@@ -1496,13 +1511,22 @@ class OfficialSegmentMultimodalBackend:
                 trigger not in ("contended_safety_ske", "live_segment_ske")
                 and self._shared_rgb_meta is not None
                 and patched_list
+                and (not self._shared_rgb_gpu_only or self._shared_rgb_ready())
             ):
                 rm = self._shared_rgb_meta
                 rgb_tensor = build_rgb_tensor_from_patches(
                     patched_list, rm["n_person"], rm["n_hand"], rm["n_ctx"], rm["crop_hw"]
                 )
+                rgb_result = None
                 if rgb_tensor is not None:
-                    cand_r, rgb_runtime = self._shared_rpc.infer_rgb(rgb_tensor)
+                    # The leader also checks readiness at execution time. Losing
+                    # promotion while sending the tensor leaves the body verdict intact.
+                    if self._shared_rgb_gpu_only:
+                        rgb_result = self._shared_rpc.infer_rgb_if_ready(rgb_tensor)
+                    else:
+                        rgb_result = self._shared_rpc.infer_rgb(rgb_tensor)
+                if rgb_result is not None:
+                    cand_r, rgb_runtime = rgb_result
                     rgb_logits = np.asarray(cand_r, dtype=np.float32).reshape(-1)
                     if rgb_logits.size != 126 or not np.isfinite(rgb_logits).all():
                         raise ActionBackendError("shared RGB RPC returned invalid 126-class logits")
@@ -1569,7 +1593,7 @@ class OfficialSegmentMultimodalBackend:
 
                 final_probs = body_probs
                 rgb_engine = None
-                if trigger not in ("contended_safety_ske", "live_segment_ske"):
+                if not self._shared_rgb_gpu_only and trigger not in ("contended_safety_ske", "live_segment_ske"):
                     if trt_pair is not None and trt_pair[1] is not None:
                         rgb_engine = trt_pair[1]
                     else:

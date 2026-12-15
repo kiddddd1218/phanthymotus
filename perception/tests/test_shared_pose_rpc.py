@@ -162,6 +162,53 @@ def _mp_action_worker(wid, engine_path, shm_dir, spec, barrier, q, **election):
 
 
 class SharedPoseRpcTests(unittest.TestCase):
+    def test_preload_one_body_session_before_group_build_and_reuse_after_failure(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td, ThreadPoolExecutor(max_workers=2) as pool:
+            eng = os.path.join(td, "pose.engine")
+            events = []
+
+            class Body:
+                def __init__(self, *args):
+                    events.append("init")
+
+                def infer(self, tensor):
+                    events.append("run")
+                    return [np.arange(126, dtype=np.float32)]
+
+            def loader(role, spec):
+                events.append(role)
+                raise RuntimeError("simulated build failure")
+
+            def connect(worker_id):
+                return open_shared_pose_session(
+                    eng, session_factory=lambda: _FakeVisionSession(eng), timeout_s=4,
+                    group="preload", worker_id=worker_id, min_workers=2,
+                    action_trt_loader=loader,
+                )
+
+            sessions = list(pool.map(connect, (1, 2)))
+            leader, client = sorted(sessions, key=lambda s: s.role != "leader")
+            try:
+                with patch("plugins.official_action._OnnxEngine", Body):
+                    spec = dict(action_onnx="body.onnx", rgb_onnx="rgb.onnx", taxonomy_hash="taxonomy",
+                                use_tensorrt=True, preload_cpu_action=True)
+                    leader.register_action_spec(spec)
+                    client.register_action_spec(spec)
+                    leader._action_build_thread.join(3)
+                    self.assertEqual(events, ["init", "action126", "rgb126"])
+                    for session in sessions:
+                        session.register_action_spec(spec)
+                        y, runtime = session.infer_action(np.zeros((1, 2, 100, 17, 3), np.float32))
+                        self.assertEqual(runtime, "onnx_cpu")
+                        np.testing.assert_array_equal(y, np.arange(126))
+                    self.assertEqual(events, ["init", "action126", "rgb126", "run", "run"])
+                    self.assertIsNone(leader._cpu_rgb_engine)
+            finally:
+                client.close()
+                leader.close()
+
     def test_grouped_client_cannot_trigger_or_replace_leader_build(self):
         with tempfile.TemporaryDirectory() as td:
             eng = os.path.join(td, "pose.engine")
@@ -448,20 +495,275 @@ class SharedPoseRpcTests(unittest.TestCase):
 
                 blob = np.full((1, 2, 100, 17, 3), 0.25, dtype=np.float32)
                 rgb = np.full((1, 8, 3, 64, 64), 0.40, dtype=np.float32)
-                la, rta = leader.infer_action(blob)
-                ca, crta = client.infer_action(blob)
-                lr, rtr = leader.infer_rgb(rgb)
-                cr, crtr = client.infer_rgb(rgb)
+                with self.assertLogs("utils.shared_pose_rpc", level="INFO") as logs:
+                    la, rta = leader.infer_action(blob)
+                    ca, crta = client.infer_action(blob)
+                    lr, rtr = leader.infer_rgb(rgb)
+                    cr, crtr = client.infer_rgb(rgb)
+                for role in ("action126", "rgb126"):
+                    self.assertIn("role=%s runtime=tensorrt_gpu count=2 wait_ms=" % role,
+                                  "\n".join(logs.output))
                 self.assertEqual((rta, crta, rtr, crtr), ("tensorrt_gpu",) * 4)
                 self.assertTrue(client.is_action_gpu_ready())
                 self.assertTrue(np.allclose(la, ca, atol=1e-6))
                 self.assertTrue(np.allclose(lr, cr, atol=1e-6))
+                for handle in (leader, client):
+                    self.assertTrue(handle.is_rgb_gpu_ready())
+                    logits, runtime = handle.infer_rgb_if_ready(rgb)
+                    self.assertEqual(runtime, "tensorrt_gpu")
+                    np.testing.assert_array_equal(logits, lr)
                 # Pose socket still runs cleanly alongside Action/RGB socket
                 frame = np.full((480, 640, 3), 90, dtype=np.uint8)
                 o1, _ = leader.infer(frame)
                 o2, _ = client.infer(frame)
                 self.assertTrue(np.allclose(o1[0], o2[0], atol=1e-4))
             finally:
+                client.close()
+                leader.close()
+
+    def test_cpu_action_two_slots_one_cold_session_and_exact_results(self):
+        from unittest.mock import patch
+
+        state = {"created": 0, "active": 0, "peak": 0}
+        lock = threading.Lock()
+        both_running = threading.Event()
+        release = threading.Event()
+
+        class CpuAct:
+            def __init__(self, *args):
+                with lock:
+                    state["created"] += 1
+
+            def infer(self, blob):
+                with lock:
+                    state["active"] += 1
+                    state["peak"] = max(state["peak"], state["active"])
+                    if state["active"] == 2:
+                        both_running.set()
+                try:
+                    if not release.wait(5):
+                        raise RuntimeError("concurrent calls did not start")
+                    if blob.flat[0] < 0:
+                        raise ValueError("simulated inference failure")
+                    return [np.arange(126, dtype=np.float32) + blob.flat[0]]
+                finally:
+                    with lock:
+                        state["active"] -= 1
+
+        class CpuRgb:
+            def __init__(self, *args):
+                pass
+
+            def infer_logits(self, x):
+                with lock:
+                    if state["active"]:
+                        raise AssertionError("legacy RGB overlapped action")
+                return np.zeros(126, dtype=np.float32)
+
+        with tempfile.TemporaryDirectory() as td, \
+                patch("plugins.official_action._OnnxEngine", CpuAct), \
+                patch("plugins.official_segment._RgbOnnxEngine", CpuRgb):
+            eng = os.path.join(td, "pose.engine")
+            session = open_shared_pose_session(
+                eng, session_factory=lambda: _FakeVisionSession(eng, delay_s=0),
+                shm_dir=td, timeout_s=5.0,
+            )
+            self.addCleanup(session.close)
+            session.register_action_spec({
+                "action_onnx": "action.onnx", "rgb_onnx": "rgb.onnx", "taxonomy_hash": "hash"
+            })
+            blob = np.ones((1, 2, 100, 17, 3), dtype=np.float32)
+            with ThreadPoolExecutor(max_workers=11) as pool:
+                tasks = [pool.submit(session.infer_action, blob * i) for i in range(10)]
+                try:
+                    self.assertTrue(both_running.wait(3))
+                    spare = session._cpu_action_slots.acquire(blocking=False)
+                    if spare:
+                        session._cpu_action_slots.release()
+                    self.assertFalse(spare)
+                    rgb = pool.submit(session.infer_rgb, np.ones((1, 8, 3, 32, 32), dtype=np.float32))
+                finally:
+                    release.set()
+                for i, task in enumerate(tasks):
+                    arr, runtime = task.result(timeout=3)
+                    self.assertEqual(runtime, "onnx_cpu")
+                    np.testing.assert_array_equal(arr, np.arange(126, dtype=np.float32) + i)
+                self.assertEqual(rgb.result(timeout=3)[1], "onnx_cpu")
+            self.assertEqual(state, {"created": 1, "active": 0, "peak": 2})
+            with self.assertRaisesRegex(ValueError, "inference failure"):
+                session.infer_action(-blob)
+            # A failed call must also return its permit.
+            with session._cpu_action_slots:
+                self.assertTrue(session._cpu_action_slots.acquire(blocking=False))
+                session._cpu_action_slots.release()
+
+    def test_cpu_session_drains_before_promotion_or_reset(self):
+        from unittest.mock import patch
+
+        for promote in (True, False):
+            with self.subTest(promote=promote), tempfile.TemporaryDirectory() as td:
+                running = threading.Event()
+                release = threading.Event()
+                build = threading.Event()
+                retiring = threading.Event()
+                sessions = []
+
+                class CpuAct:
+                    def __init__(self, *args):
+                        sessions.append(self)
+
+                    def infer(self, blob):
+                        running.set()
+                        if not release.wait(5):
+                            raise RuntimeError("CPU call stuck")
+                        return [np.ones(126, dtype=np.float32)]
+
+                def loader(role, spec):
+                    build.wait(5)
+                    return _FakeActionOrRgbTrt(role)
+
+                eng = os.path.join(td, "pose.engine")
+                session = open_shared_pose_session(
+                    eng, session_factory=lambda: _FakeVisionSession(eng, delay_s=0),
+                    shm_dir=td, timeout_s=5, action_trt_loader=loader,
+                )
+                spec = {"action_onnx": "action.onnx", "taxonomy_hash": "hash", "use_tensorrt": promote}
+                session.register_action_spec(spec)
+                exclusive = session._cpu_exclusive
+
+                def observe_drain():
+                    retiring.set()
+                    return exclusive()
+
+                try:
+                    with patch("plugins.official_action._OnnxEngine", CpuAct), \
+                            patch.object(session, "_cpu_exclusive", observe_drain), \
+                            ThreadPoolExecutor(max_workers=2) as pool:
+                        blob = np.ones((1, 2, 100, 17, 3), dtype=np.float32)
+                        active = pool.submit(session.infer_action, blob)
+                        try:
+                            self.assertTrue(running.wait(3))
+                            if promote:
+                                build.set()
+                            else:
+                                reset = pool.submit(session.register_action_spec,
+                                                    dict(spec, action_onnx="new.onnx"))
+                            self.assertTrue(retiring.wait(3))
+                            self.assertIs(session._cpu_action_engine, sessions[0])
+                        finally:
+                            release.set()
+                        self.assertEqual(active.result(timeout=3)[1], "onnx_cpu")
+                        if promote:
+                            session._action_build_thread.join(timeout=3)
+                            self.assertTrue(session.is_action_gpu_ready())
+                            # A pending CPU request must recheck promotion on admission.
+                            self.assertIsNone(session._infer_action_cpu(blob))
+                            self.assertEqual(session.infer_action(blob)[1], "tensorrt_gpu")
+                        else:
+                            self.assertEqual(reset.result(timeout=3), 0)
+                            self.assertEqual(session._action_spec["action_onnx"], "new.onnx")
+                        self.assertIsNone(session._cpu_action_engine)
+                        self.assertEqual(len(sessions), 1)
+                finally:
+                    build.set()
+                    release.set()
+                    session.close()
+
+    def test_slow_optional_rgb_is_discarded_without_losing_the_session(self):
+        from unittest.mock import patch
+
+        blocked = threading.Event()
+        release = threading.Event()
+
+        class SlowRgb(_FakeActionOrRgbTrt):
+            def infer(self, tensor):
+                if np.mean(tensor) > 0.5:
+                    blocked.set()
+                    release.wait(3)
+                return super().infer(tensor)
+
+        with tempfile.TemporaryDirectory() as td:
+            eng = os.path.join(td, "pose.engine")
+
+            def connect():
+                return open_shared_pose_session(
+                    eng, session_factory=lambda: _FakeVisionSession(eng, delay_s=0),
+                    action_trt_loader=lambda role, spec: SlowRgb(role),
+                    shm_dir=td, timeout_s=5,
+                )
+
+            leader, client = connect(), connect()
+            try:
+                spec = dict(action_onnx="action.onnx", rgb_onnx="rgb.onnx", use_tensorrt=True,
+                            rgb_meta={"crop_hw": 32})
+                leader.register_action_spec(spec)
+                leader._action_build_thread.join(timeout=3)
+                client.register_action_spec(spec)
+                self.assertTrue(client.is_rgb_gpu_ready())
+                rgb = np.ones((1, 8, 3, 32, 32), np.float32)
+                with patch("utils.shared_pose_rpc._RGB_WAIT_S", 0.10):
+                    self.assertIsNone(client.infer_rgb_if_ready(rgb))
+                    self.assertTrue(blocked.is_set())
+                    self.assertIsNone(leader.infer_rgb_if_ready(rgb))
+                release.set()
+                self.assertEqual(client.infer_rgb_if_ready(rgb * 0)[1], "tensorrt_gpu")
+                self.assertIsNone(leader._cpu_rgb_engine)
+            finally:
+                release.set()
+                client.close()
+                leader.close()
+
+    def test_optional_rgb_independent_readiness_and_gpu_loss_never_calls_cpu(self):
+        from unittest.mock import patch
+
+        class UnstableRgb(_FakeActionOrRgbTrt):
+            def infer(self, arr):
+                if np.mean(arr) > 0.5:
+                    raise RuntimeError("simulated GPU loss")
+                return super().infer(arr)
+
+        def loader(role, spec):
+            if role == "action126":
+                raise RuntimeError("action build failed")
+            return UnstableRgb(role)
+
+        with tempfile.TemporaryDirectory() as td:
+            eng = os.path.join(td, "pose.engine")
+            def make():
+                return open_shared_pose_session(
+                    eng, session_factory=lambda: _FakeVisionSession(eng, delay_s=0),
+                    shm_dir=td, action_trt_loader=loader, timeout_s=5.0,
+                )
+            leader, client, stale = make(), make(), make()
+            try:
+                spec = {
+                    "action_onnx": "action.onnx", "rgb_onnx": "rgb.onnx",
+                    "use_tensorrt": True, "rgb_meta": {"crop_hw": 32},
+                }
+                leader.register_action_spec(spec)
+                leader._action_build_thread.join(timeout=5.0)
+                rgb = np.zeros((1, 8, 3, 32, 32), dtype=np.float32)
+                for peer in (client, stale):
+                    peer.register_action_spec(spec)
+                    self.assertFalse(peer.is_action_gpu_ready())
+                    self.assertTrue(peer.is_rgb_gpu_ready())
+                with patch.object(leader, "_infer_rgb_cpu", side_effect=AssertionError("CPU RGB")) as cpu:
+                    self.assertEqual(client.infer_rgb_if_ready(rgb)[1], "tensorrt_gpu")
+                    self.assertIsNone(client.infer_rgb_if_ready(rgb + 1))
+                    self.assertFalse(client.is_rgb_gpu_ready())
+                    self.assertFalse(leader.is_rgb_gpu_ready())
+                    self.assertIsNone(leader.infer_rgb_if_ready(rgb))
+                    # The other client still thinks RGB is ready. The new opcode
+                    # must decline even though its readiness hint is stale.
+                    self.assertTrue(stale.is_rgb_gpu_ready())
+                    self.assertIsNone(stale.infer_rgb_if_ready(rgb))
+                    self.assertFalse(stale.is_rgb_gpu_ready())
+                    cpu.assert_not_called()
+                # Skips consume their complete response and leave the legacy RPC intact.
+                with patch.object(leader, "_infer_rgb_cpu", return_value=np.zeros(126)):
+                    self.assertEqual(stale.infer_rgb(rgb)[1], "onnx_cpu")
+            finally:
+                stale.close()
                 client.close()
                 leader.close()
 
@@ -520,8 +822,18 @@ class SharedPoseRpcTests(unittest.TestCase):
                     client.register_action_spec(spec)
                     blob = np.full((1, 2, 100, 17, 3), 0.1, dtype=np.float32)
                     rgb = np.full((1, 8, 3, 32, 32), 0.2, dtype=np.float32)
-                    la1, rt1 = client.infer_action(blob)
-                    lr1, rtr1 = client.infer_rgb(rgb)
+                    with self.assertLogs("utils.shared_pose_rpc", level="INFO") as logs:
+                        for _ in range(5):
+                            la1, rt1 = client.infer_action(blob)
+                        for handle in (leader, client):
+                            self.assertFalse(handle.is_rgb_gpu_ready())
+                            self.assertIsNone(handle.infer_rgb_if_ready(rgb))
+                        self.assertIsNone(leader._cpu_rgb_engine)
+                        lr1, rtr1 = client.infer_rgb(rgb)
+                    timings = [line for line in logs.output if "runtime=onnx_cpu" in line]
+                    self.assertEqual(len(timings), 4)
+                    self.assertTrue(all("wait_ms=" in line and "exec_ms=" in line for line in timings))
+                    self.assertIn("role=rgb126 runtime=onnx_cpu count=1", timings[-1])
                     self.assertEqual((rt1, rtr1), ("onnx_cpu", "onnx_cpu"))
                     self.assertFalse(client.is_action_gpu_ready())
                     self.assertIsNotNone(leader._cpu_action_engine)
@@ -595,6 +907,8 @@ class SharedPoseRpcTests(unittest.TestCase):
 
                     os.kill(lp.pid, signal.SIGKILL)
                     lp.join(timeout=5.0)
+                    self.assertIsNone(cli.infer_rgb_if_ready(rgb))
+                    self.assertEqual(cli.role, "client")
                     # Client promotes itself on next action call, serves via CPU fallback if TRT
                     # thread is still starting, and promotes to GPU TRT on its own CUDA thread!
                     from unittest.mock import patch
@@ -614,6 +928,8 @@ class SharedPoseRpcTests(unittest.TestCase):
                     while not cli.is_action_gpu_ready() and time.monotonic() < t_end:
                         time.sleep(0.02)
                     self.assertTrue(cli.is_action_gpu_ready())
+                    with patch.object(cli._promoted, "infer_rgb", side_effect=AssertionError("legacy RPC")):
+                        self.assertEqual(cli.infer_rgb_if_ready(rgb)[1], "tensorrt_gpu")
                     la3, rt3 = cli.infer_action(blob)
                     lr3, rtr3 = cli.infer_rgb(rgb)
                     self.assertEqual((rt3, rtr3), ("tensorrt_gpu", "tensorrt_gpu"))
@@ -687,7 +1003,8 @@ class SharedPoseRpcTests(unittest.TestCase):
                 with patch("plugins.official_action._OnnxEngine", side_effect=_forbid), \
                      patch("plugins.official_segment._RgbOnnxEngine", side_effect=_forbid):
                     clf = OfficialActionBackend(manifest_path=str(man_p))
-                    seg = OfficialSegmentMultimodalBackend(clf, use_tensorrt=True, shared_rpc=client)
+                    seg = OfficialSegmentMultimodalBackend(
+                        clf, use_tensorrt=True, shared_rpc=client, shared_rgb_gpu_only=True)
                     self.assertTrue(seg.uses_shared_rpc)
                     t_end = time.monotonic() + 5.0
                     while not leader.is_action_gpu_ready() and time.monotonic() < t_end:

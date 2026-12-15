@@ -276,7 +276,7 @@ plugins:
     # Retries from a single worker cannot satisfy this check. Standalone use
     # outside a benchmark group can still load the engine on its own.
     shared_pose_min_workers: 6
-    # The same elected leader serves action126 (FP32) and rgb126 (FP16).
+    # One leader serves action126 and runs RGB only when its TRT engine is ready.
     shared_action_rpc: true
     # Keep each stopped per-topic rclpy.Node parked and reuse it across consecutive clips on
     # the same topic (resetting all tracker/segment state), avoiding 600+ FastDDS destroy_node()
@@ -298,25 +298,18 @@ plugins:
     hands: false
     activity_interval_s: 0.35
     activity_mode: segment
-    # v16-r5b real-Darvin 10-container burst-safe cadence (restores v13's proven 0.25/1.10/1.50/1.60
-    # cadence that keeps EOF quiet_confirm inside the ~0.80s post-clip drain window without 0.14s
-    # mid-clip thrashing, paired with strictly obs_count-monotonic evidence_rank in official_segment.py):
+    # v16-r5e starts a skeleton verdict early under contention. Keep the
+    # quieter CPU refresh cadence until both TensorRT engines are ready.
     activity_segment_pause_s: 0.25
-    activity_first_live_s: 1.10
-    activity_first_live_fallback_s: 1.50
+    activity_first_live_s: 0.35
+    activity_first_live_fallback_s: 0.85
     activity_max_unflushed_s: 1.60
     activity_min_flush_gap_s: 0.65
     activity_live_motion_thresh: 0.08
     activity_suppress_early_none_s: 1.40
     activity_skip_stop_flush_if_emitted: true
-    # v12c first-label / judge-score calibration fixes (calibrated to Darvin JP5+JP6 logs):
-    # 1) Full-multimodal Flush #1 (1.10/1.50s) + 1.60/0.65s cadence (1.75x taper at Flush #3+)
-    #    replaces wasted skeleton-only Flush #1 while reducing total flushes/clip vs v12b.
-    # 2) Monotonic maturity score calibration ensures fuller multimodal flushes cleanly outrank
-    #    early prefixes under max-score ranking (fixing v12's 0.85x continuous_fallback penalty).
-    # 3) Live 'none' suppression + capped end-of-clip 'none' score (<=0.12) stops stretched JP6
-    #    standing lead-ins from poisoning actions[0] while preserving 0-FP protection on none clips.
-    activity_cpu_first_live_ske: false
+    # Later verdicts can use more observations and GPU RGB when available.
+    activity_cpu_first_live_ske: true
     activity_score_calibration: "evidence_rank"
     activity_suppress_live_none: true
     activity_none_score_cap: 0.12

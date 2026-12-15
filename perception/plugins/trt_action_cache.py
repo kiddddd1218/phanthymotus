@@ -25,6 +25,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Optional
@@ -41,7 +42,7 @@ from utils.runtime_profile import (
 log = logging.getLogger(__name__)
 
 DEFAULT_CACHE_DIR = "/dev/shm/phanthymotus_trt_cache"
-VERIFY_REV = "v3_ws64"
+VERIFY_REV = "v4_fold_ws64"
 FAILED_TTL_S = 300.0
 ADMISSION_RETRY_S = 20.0
 BUILD_MIN_AVAIL_MIB = 960
@@ -331,6 +332,70 @@ def _find_trtexec() -> Optional[str]:
     return found if found else None
 
 
+_SENSITIVE = re.compile(
+    r"token|password|passwd|secret|credential|cookie|authorization|bearer|api[-_]?key|"
+    r"access[-_]?key|private[-_]?key|signature\s*=|(?:gh[pousr]|hf)_[\w-]+", re.I,
+)
+_TRT_ERROR = re.compile(
+    r"\[E\]|\berror\b|failed|unsupported|workspace|out of memory|no implementation|"
+    r"\bexception\b|cannot|not supported|timed? ?out|invalid|insufficient|skipping tactic", re.I,
+)
+
+
+def _diagnostic(text: str, limit: int = 512) -> str:
+    """Bound and sanitize child diagnostics, favoring actual TensorRT errors."""
+    if not text:
+        return ""
+    # Drop incomplete lines at the cut so a detached credential value cannot
+    # appear without its prefix. Never scan arbitrary-size trtexec output.
+    if len(text) > 32768:
+        text = text[:16384].rpartition("\n")[0] + "\n" + text[-16384:].partition("\n")[2]
+    lines = text.splitlines()
+    messages = []
+    for line in lines:
+        if len(line) > 2048 or _SENSITIVE.search(line):
+            continue
+        line = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", line)
+        line = re.sub(r"\S*://\S+|[\w.+-]+@[\w.-]+", "<url>", line)
+        line = re.sub(r"[\w.~-]*[/\\][^\s,;)'\"<>]+", "<path>", line)
+        line = re.sub(r"[A-Za-z0-9_+=-]{32,}", "<id>", line)
+        line = " ".join("".join(c if c.isprintable() else " " for c in line).split())
+        if line:
+            messages.append(line[:320])
+    faults = [line for line in messages if _TRT_ERROR.search(line)]
+    selected = list(dict.fromkeys(faults or messages[-2:]))
+    return " | ".join(selected[:2] + (selected[-1:] if len(selected) > 2 else []))[:limit]
+
+
+def _report_build(role: str, rc: int, out: str, err: str) -> None:
+    """Report stderr separately so a trailing JSON envelope cannot bury the cause."""
+    report = log.info if rc == 0 else log.warning
+    if err:
+        report("[trt-action] %s stderr: %s", role, _diagnostic(err, 900) or "<redacted>")
+    try:
+        result = json.loads(out.rstrip().rsplit("\n", 1)[-1])
+    except ValueError:
+        result = None
+    if not isinstance(result, dict):
+        if out:
+            report("[trt-action] %s stdout: %s", role, _diagnostic(out) or "<redacted>")
+        return
+    report("[trt-action] %s build input=%s elapsed=%ss trt=%s", role,
+           _diagnostic(str(result.get("build_input", "unknown")), 64),
+           _diagnostic(str(result.get("elapsed_s", "?")), 16),
+           _diagnostic(str(result.get("trt_version", "?")), 24))
+    attempts = result.get("attempts")
+    if not isinstance(attempts, list):
+        return
+    for attempt in attempts[:6]:
+        if not isinstance(attempt, dict):
+            continue
+        fields = ("precision", "builder", "stage", "ok", "max_abs_diff", "min_cosine", "error")
+        summary = " ".join("%s=%s" % (k, _diagnostic(str(attempt[k]), 768) or "<redacted>")
+                           for k in fields if k in attempt)
+        report("[trt-action] %s attempt: %.900s", role, summary)
+
+
 def _build_plan_with_trtexec(
     onnx_path: Path, engine_tmp: Path, *, fp16: bool, trt_ver: str, workspace_mib: int = 128,
     deadline: Optional[float] = None, timeout_s: float = 90.0,
@@ -349,7 +414,7 @@ def _build_plan_with_trtexec(
     if major >= 10:
         opt_cmd.append("--builderOptimizationLevel=2")
 
-    tail = ""
+    diagnostics = []
     abs_deadline = float(deadline) if deadline is not None else (time.monotonic() + float(timeout_s))
     for cmd in (opt_cmd, base_cmd):
         rem = abs_deadline - time.monotonic() - TEARDOWN_RESERVE_S
@@ -368,15 +433,17 @@ def _build_plan_with_trtexec(
             return False, "unreaped"
         if rc < -2 or rc >= 128:
             return False, "signal_killed:%d" % rc
-        tail = (err or out)[-600:]
-    return False, f"trtexec failed: {tail}"
+        diagnostics.append("rc=%d stderr=%s stdout=%s" % (
+            rc, _diagnostic(err, 192) or "-", _diagnostic(out, 120) or "-",
+        ))
+    return False, "trtexec failed: " + " | ".join(diagnostics)
 
 
 def _build_plan_with_python_trt(onnx_path: Path, engine_tmp: Path, *, fp16: bool, workspace_mib: int = 64) -> tuple:
     try:
         import tensorrt as trt
     except Exception as error:
-        return False, f"import tensorrt failed: {error}"
+        return False, "import tensorrt failed: " + _diagnostic(str(error))
     logger = trt.Logger(trt.Logger.WARNING)
     builder = trt.Builder(logger)
     flags = 1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH)
@@ -385,7 +452,7 @@ def _build_plan_with_python_trt(onnx_path: Path, engine_tmp: Path, *, fp16: bool
     parsed = parser.parse_from_file(str(onnx_path)) if hasattr(parser, "parse_from_file") else parser.parse(onnx_path.read_bytes())
     if not parsed:
         errs = [str(parser.get_error(i)) for i in range(parser.num_errors)]
-        return False, "OnnxParser failed: " + "; ".join(errs[:3])
+        return False, "OnnxParser failed: " + _diagnostic("\n".join(errs[:3]))
     config = builder.create_builder_config()
     pool_bytes = int(workspace_mib) * 1024 * 1024
     if hasattr(config, "set_memory_pool_limit") and hasattr(trt, "MemoryPoolType"):
@@ -421,6 +488,47 @@ def _compute_cpu_reference(role: str, onnx_path: Path, taxonomy_hash: str, norma
     return refs
 
 
+def _fold_for_trt(source: Path, target: Path, *, role: str, taxonomy_hash: str,
+                  normalization: str, probes: list, references: list, deadline: float) -> Path:
+    """Materialize constant Cast/Mul weights for TRT inside the isolated child.
+
+    BASIC keeps standard ONNX operators. Compare the reloaded graph to the
+    original ORT outputs before either TensorRT builder can use it.
+    """
+    if deadline - time.monotonic() <= TEARDOWN_RESERVE_S + 10.0:
+        return source
+    try:
+        import onnxruntime as ort
+
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = opts.inter_op_num_threads = 1
+        opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        opts.enable_cpu_mem_arena = opts.enable_mem_pattern = False
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+        opts.optimized_model_filepath = str(target)
+        session = ort.InferenceSession(str(source), opts, providers=["CPUExecutionProvider"])
+        del session
+        gc.collect()
+        release_idle_heap()
+        if not target.is_file() or target.stat().st_size == 0:
+            raise ValueError("empty optimized ONNX")
+        target.chmod(0o400)
+        if deadline - time.monotonic() <= TEARDOWN_RESERVE_S + 10.0:
+            return source
+        folded = _compute_cpu_reference(role, target, taxonomy_hash, normalization, probes)
+        ok, metrics = check_logits_parity(references, folded, fp16=False)
+        if not ok:
+            raise ValueError("folded CPU parity failed %s" % metrics)
+        return target
+    except Exception as error:
+        log.warning("[trt-action] %s fold unavailable, using verified original: %s %s",
+                    role, type(error).__name__, _diagnostic(str(error), 256))
+        return source
+    finally:
+        gc.collect()
+        release_idle_heap()
+
+
 def build_and_verify_trt_engine(
     *, role: str, onnx_path: Path, onnx_sha256: str, taxonomy_hash: str, normalization: str,
     expected_shape: tuple, engine_out: Path, failed_out: Path, prefer_fp16: bool = True,
@@ -439,14 +547,6 @@ def build_and_verify_trt_engine(
             f"ONNX SHA-256 mismatch for {onnx_path}: expected {onnx_sha256}, got {actual_onnx_sha}"
         )
     engine_out.parent.mkdir(parents=True, exist_ok=True)
-    # Give both CPU ORT parity and TensorRT builder one immutable, already-verified ONNX snapshot.
-    onnx_snap = engine_out.parent / (".%s.%d.onnx.snap" % (role, os.getpid()))
-    fd_snap = os.open(str(onnx_snap), os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
-    try:
-        os.write(fd_snap, onnx_bytes)
-    finally:
-        os.close(fd_snap)
-    del onnx_bytes
     probes = _deterministic_probes(role, expected_shape)
     from utils.tensorrt_runtime import TensorRTEngine
     attempts = []
@@ -454,8 +554,19 @@ def build_and_verify_trt_engine(
     unreaped = False
     precisions = (True, False) if prefer_fp16 else (False,)
     tmp_path = engine_out.with_suffix(".engine.tmp.%d" % os.getpid())
+    sandbox = tempfile.TemporaryDirectory(prefix=".trt-input-", dir=str(engine_out.parent))
     try:
+        # Both cache identity and parity use the same verified original bytes.
+        onnx_snap = Path(sandbox.name) / "verified.onnx"
+        onnx_snap.write_bytes(onnx_bytes)
+        onnx_snap.chmod(0o400)
+        del onnx_bytes
         ref_logits = _compute_cpu_reference(role, onnx_snap, taxonomy_hash, normalization, probes)
+        build_path = _fold_for_trt(
+            onnx_snap, Path(sandbox.name) / "folded.onnx", role=role, taxonomy_hash=taxonomy_hash,
+            normalization=normalization, probes=probes, references=ref_logits, deadline=deadline,
+        )
+        build_input = "original" if build_path == onnx_snap else "ort_basic"
         for use_fp16 in precisions:
             if signal_killed or unreaped:
                 break
@@ -467,15 +578,18 @@ def build_and_verify_trt_engine(
                     break
                 if tmp_path.exists():
                     tmp_path.unlink()
-                if builder_kind == "trtexec":
-                    ok_b, method = _build_plan_with_trtexec(
-                        onnx_snap, tmp_path, fp16=use_fp16, trt_ver=trt_ver,
-                        workspace_mib=workspace_mib, deadline=deadline, timeout_s=min(rem, 90.0),
-                    )
-                else:
-                    ok_b, method = _build_plan_with_python_trt(
-                        onnx_snap, tmp_path, fp16=use_fp16, workspace_mib=workspace_mib
-                    )
+                try:
+                    if builder_kind == "trtexec":
+                        ok_b, method = _build_plan_with_trtexec(
+                            build_path, tmp_path, fp16=use_fp16, trt_ver=trt_ver,
+                            workspace_mib=workspace_mib, deadline=deadline, timeout_s=min(rem, 90.0),
+                        )
+                    else:
+                        ok_b, method = _build_plan_with_python_trt(
+                            build_path, tmp_path, fp16=use_fp16, workspace_mib=workspace_mib
+                        )
+                except Exception as error:
+                    ok_b, method = False, "%s: %s" % (type(error).__name__, _diagnostic(str(error)))
                 if not ok_b:
                     if str(method) == "unreaped":
                         attempts.append({"precision": prec_name, "builder": builder_kind, "stage": "unreaped", "error": method})
@@ -486,7 +600,8 @@ def build_and_verify_trt_engine(
                         signal_killed = True
                         break
                     st_name = "deadline" if "deadline" in str(method) or "timeout" in str(method) else "build"
-                    attempts.append({"precision": prec_name, "builder": builder_kind, "stage": st_name, "error": method})
+                    attempts.append({"precision": prec_name, "builder": builder_kind, "stage": st_name,
+                                     "error": _diagnostic(str(method), 768)})
                     continue
 
                 if time.monotonic() >= deadline:
@@ -505,7 +620,8 @@ def build_and_verify_trt_engine(
                         arr = out[0] if isinstance(out, (list, tuple)) else out
                         tst_logits.append(np.asarray(arr, dtype=np.float32).reshape(-1))
                 except Exception as error:
-                    attempts.append({"precision": prec_name, "builder": builder_kind, "stage": "infer", "error": str(error)})
+                    attempts.append({"precision": prec_name, "builder": builder_kind, "stage": "infer",
+                                     "error": _diagnostic(str(error))})
                     continue
                 finally:
                     if trt_eng is not None:
@@ -533,6 +649,7 @@ def build_and_verify_trt_engine(
                     info = {
                         "ok": True, "verify_rev": VERIFY_REV, "role": role, "trt_version": trt_ver,
                         "precision": prec_name, "onnx_sha256": str(onnx_sha256).lower(),
+                        "build_input": build_input, "attempts": attempts,
                         "engine_sha256": eng_sha, "uid": os.getuid(),
                         "elapsed_s": round(time.monotonic() - t0, 2), **metrics,
                     }
@@ -551,16 +668,17 @@ def build_and_verify_trt_engine(
                 if tmp_path.exists():
                     tmp_path.unlink()
     finally:
-        for p_clean in (tmp_path, onnx_snap):
-            if p_clean.exists():
-                try:
-                    p_clean.unlink()
-                except OSError:
-                    pass
+        sandbox.cleanup()
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
     all_deadline = (not signal_killed) and (not unreaped) and bool(attempts) and all(a.get("stage") == "deadline" for a in attempts)
     fail_payload = {
         "ok": False, "transient": all_deadline, "signal_killed": signal_killed, "unreaped": unreaped,
+        "build_input": build_input,
         "verify_rev": VERIFY_REV, "role": role, "trt_version": trt_ver,
         "onnx_sha256": str(onnx_sha256).lower(), "elapsed_s": round(time.monotonic() - t0, 2), "attempts": attempts,
     }
@@ -813,17 +931,18 @@ class TrtActionEngineManager:
         env["PYTHONPATH"] = perception_root + (":" + old_pp if old_pp else "")
         try:
             rc, out, err = _run_pg_subprocess(cmd, env=env, timeout_s=exec_budget, new_session=True)
+            _report_build(role, rc, out, err)
             if rc == 0 and engine_out.is_file():
-                log.info("[trt-action] isolated build ok for %s: %s", role, out.strip()[-240:])
+                log.info("[trt-action] isolated build ok for %s", role)
                 return "ok"
-            log.warning("[trt-action] isolated build failed for %s (rc=%s): %s", role, rc, (err + " " + out).strip()[-320:])
+            log.warning("[trt-action] isolated build failed for %s (rc=%s)", role, rc)
             if rc in (-2, 76):
                 return "unreaped"
             if rc < -2 or rc >= 128:
                 return "signal_killed"
             return "transient" if rc in (-1, 75) else "failed"
         except Exception as error:
-            log.warning("[trt-action] isolated build exception for %s: %s", role, error)
+            log.warning("[trt-action] isolated build exception for %s: %s", role, _diagnostic(str(error)))
             return "failed"
 
     def _ensure_plan_on_shm(self, spec: dict, *, trt_ver: str, serialize_loads: bool, deadline: float) -> str:

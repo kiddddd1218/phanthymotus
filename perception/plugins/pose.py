@@ -1434,7 +1434,15 @@ class _PoseNode(Node):
                 # it is the safe side: the id it was keyed to can belong to
                 # whoever the live tracker is following now.
                 self._segment_carry = None
+            trace_first = self._trace_first_action
             self._publish(persons, emit_gestures=False, publish_skeleton=False, count_frame=False)
+            if trace_first and not self._trace_first_action:
+                log.info(
+                    "[pose] first segment action trigger=%s body=%s rgb=%s "
+                    "observations=%d infer_ms=%.1f since_first_obs_ms=%.1f stopping=%s",
+                    trigger, ev_rt, ev_raw.get("rgb_runtime", "none"), obs_count, infer_ms,
+                    1000.0 * (time.monotonic() - records[0][1]), self._stop_event.is_set(),
+                )
             # Update segment state & published count ONLY after ROS publish succeeds for the same generation.
             if seg_buf is not None:
                 seg_buf.note_flush_done(
@@ -2931,6 +2939,7 @@ class PosePerceptionPlugin:
                     serialize_trt_loads=bool(self._plugin_cfg.get("serialize_engine_loads", True)),
                     onnx_session_cache=self._official_onnx_sessions,
                     shared_rpc=shared_action_rpc,
+                    shared_rgb_gpu_only=merged["shared_action_rpc"],
                     none_min_prob=merged["activity_none_min_prob"],
                     none_max_alt_prob=merged["activity_none_max_alt_prob"],
                     none_min_alt_prob=merged["activity_none_min_alt_prob"],
