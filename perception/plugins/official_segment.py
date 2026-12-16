@@ -464,9 +464,9 @@ class SegmentObservationBuffer:
                             first_trig = "live_segment"
                         return snap, first_trig, gen, seq
 
-            # Slow CPU pose safety-net emission for 1-2 frame clips under heavy CPU starvation;
-            # obeys the same retry cooldown and single-shot skeleton attempt guard so eligible
-            # retries upgrade to full multimodal inference instead of looping skeleton-only.
+            # Under slow pose delivery, a multimodal worker needs two frames
+            # before spending its first call. Honor the configured RGB policy
+            # here too, even when the first pose alone took over 420 ms.
             slow_retry_cool = 0.12 if gcfg else min(0.25, max(0.15, eff_min_gap_base * 0.15))
             slow_gap_ok = (
                 self._last_flush_done_mono <= 0.0
@@ -476,7 +476,7 @@ class SegmentObservationBuffer:
                 self._emitted_for_segment == 0
                 and slow_gap_ok
                 and (
-                    (n >= 1 and self._ewma_pose_ms >= 420.0)
+                    (self._cpu_first_live_ske and n >= 1 and self._ewma_pose_ms >= 420.0)
                     or (n >= 2 and self._ewma_pose_ms >= 380.0)
                 )
             ):
@@ -485,7 +485,7 @@ class SegmentObservationBuffer:
                 self._last_emitted_obs_seq = seq
                 self._last_emitted_was_quiet = False
                 self._last_flush_mono = float(now_mono)
-                if not gcfg and not self._cpu_ske_attempted:
+                if not gcfg and self._cpu_first_live_ske and not self._cpu_ske_attempted:
                     self._cpu_ske_attempted = True
                     slow_trig = "live_segment_ske"
                 else:

@@ -1230,6 +1230,16 @@ class OfficialSegmentTests(unittest.TestCase):
         slow_buf.record_observation(0.0, 10.0, boxes, scores, kp, (480, 640), pose_ms=450.0)
         p_s1 = slow_buf.pop_for_flush_with_gen(10.01, max_unflushed_s=1.80, allow_quiet=False)
         self.assertEqual(p_s1[1], "live_segment_ske")
+        mm = SegmentObservationBuffer(quiet_s=0.25, first_live_s=0.80,
+                                      first_live_fallback_s=1.05, min_flush_gap_s=0.35,
+                                      live_motion_thresh=0.08, cpu_first_live_ske=False)
+        mm.note_ingress(10.0)
+        mm.record_observation(0.0, 10.45, boxes, scores, kp, (480, 640), pose_ms=450.0)
+        self.assertIsNone(mm.pop_for_flush_with_gen(10.45, max_unflushed_s=1.30, allow_quiet=False))
+        mm.record_observation(0.45, 10.90, boxes, scores, kp, (480, 640), pose_ms=450.0)
+        first_mm = mm.pop_for_flush_with_gen(10.90, max_unflushed_s=1.30, allow_quiet=False)
+        self.assertEqual(first_mm[1], "live_segment")
+        self.assertEqual(len(first_mm[0]), 2)
         slow_buf.note_flush_done(10.05, published=False, generation=p_s1[2], trigger=p_s1[1], obs_seq=p_s1[3])
         self.assertIsNone(slow_buf.pop_for_flush_with_gen(10.10, max_unflushed_s=1.80, allow_quiet=False))
         p_s2 = slow_buf.pop_for_flush_with_gen(10.30, max_unflushed_s=1.80, allow_quiet=False)

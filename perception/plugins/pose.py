@@ -42,6 +42,7 @@ import logging
 import math
 import os
 import queue
+import re
 import threading
 import time
 from concurrent.futures import Future, TimeoutError as FutureTimeout
@@ -2464,7 +2465,7 @@ class PosePerceptionPlugin:
             module = self._cv2 = _load_configured_cv2()
         return module
 
-    def _ensure_model(self):
+    def _ensure_model(self, input_topic=None):
         if self._model is not None:
             return
         with self._model_lock:
@@ -2501,9 +2502,22 @@ class PosePerceptionPlugin:
             if self._plugin_cfg.get("shared_pose_rpc", False):
                 from utils.shared_pose_rpc import open_shared_pose_session
 
-                log.info(f"[pose] opening shared GPU pose session: {engine_path}")
+                # The warmup instance name is identical across workers. The camera
+                # topic carries the run ID and a stable, distinct worker suffix.
+                # Photo / standalone use has no ten-worker startup requirement.
+                prefix = "/benchmark/camera/image/pose_"
+                group, member, minimum = "", 0, 1
+                if input_topic and input_topic.startswith("/benchmark/"):
+                    match = re.fullmatch(prefix + r"([a-zA-Z0-9_-]+)_([0-9]+)", input_topic)
+                    if not match:
+                        raise ValueError("cannot identify shared pose worker group")
+                    group, member = match[1], int(match[2])
+                    minimum = int(self._plugin_cfg.get("shared_pose_min_workers", 6))
+                log.info("[pose] opening shared GPU pose session: %s worker=%d minimum=%d",
+                         engine_path, member, minimum)
                 self._model = open_shared_pose_session(
                     engine_path,
+                    group=group, worker_id=member, min_workers=minimum,
                     session_factory=lambda: VisionEngineSession(engine_path),
                     load_slot=lambda: pose_engine_load_slot(
                         log, self._plugin_cfg.get("serialize_engine_loads", False),
@@ -3469,7 +3483,7 @@ class PosePerceptionPlugin:
         if previous is not None:
             def _bg_start():
                 try:
-                    self._ensure_model()
+                    self._ensure_model(input_topic)
                 except Exception as error:  # noqa: BLE001
                     # The outcome is published before the reservation is
                     # dropped, so nobody sees "not loading, no error" and

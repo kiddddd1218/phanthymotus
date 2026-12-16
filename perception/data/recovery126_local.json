@@ -1,0 +1,26 @@
+{
+  "revision": "recovery126-grid68-local",
+  "taxonomy_sha256": "1b2d18cc674dee07e8b213cf7ac98e6301a88d52d13fdc3219eafbeb0869c242",
+  "files": {
+    "action126.onnx": {
+      "size": 3300952,
+      "sha256": "e6e37c07ddc0ed1570ecc9d904ffdc0f1a2a5d6ba9d09665c020226cc4f6c3c9"
+    },
+    "artifact.json": {
+      "size": 18231,
+      "sha256": "c7603f5eaf0b481f17b9eb95ff2120ac8485834d795c5b1226a4368679159071"
+    },
+    "calibration.json": {
+      "size": 454,
+      "sha256": "d75a3032f785d1bb94549a84ea6bd519407edee0b6accd8c55e9255701707f37"
+    },
+    "rgb126.onnx": {
+      "size": 1754191,
+      "sha256": "e2f058b2291a4cb39454a3ba4ccd85a7d35f2d799e0bcd67062b283f46d83252"
+    },
+    "router_calibration.json": {
+      "size": 2452,
+      "sha256": "782b430038401327bc62b6e5982e38c8ec7f0ca67e3df0107e3aac6e0596aedf"
+    }
+  }
+}

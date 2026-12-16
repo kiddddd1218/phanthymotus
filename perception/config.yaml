@@ -269,15 +269,15 @@ plugins:
   # enabled-but-unwired card costs nothing. On an 8 GB Orin the binding
   # constraint is memory, not GPU time.
   pose:
-    # Share ONE TensorRT pose engine across all ten containers via /dev/shm AF_UNIX RPC:
-    # leader loads yolo26s-pose.engine once (~1.6 GiB JP5 / ~0.3 GiB JP6); the other nine
-    # workers run zero-CUDA clients (~120 MiB each), enabling 10/10 JP5 survival and ~20 FPS JP6.
+    # Share one pose engine across benchmark workers even with private /dev/shm.
+    # Each worker keeps its own CPU action and RGB sessions.
     shared_pose_rpc: true
+    shared_pose_min_workers: 6
     # Keep each stopped per-topic rclpy.Node parked and reuse it across consecutive clips on
     # the same topic (resetting all tracker/segment state), avoiding 600+ FastDDS destroy_node()
     # cycles that trigger SIGSEGV (exit 139) on ROS2 Humble JP6 and saving ~1s/clip reconnect.
     reuse_idle_nodes: true
-    # Judge workers share /dev/shm. Load one TensorRT body engine at a time.
+    # Apply memory admission checks inside the elected worker.
     serialize_engine_loads: true
     # JP5 (TensorRT 8) only; ignored on every other family. With
     # CUDA_MODULE_LOADING=LAZY + shared TRT scratch + malloc_trim inside the
@@ -294,20 +294,15 @@ plugins:
     activity_interval_s: 0.35
     activity_mode: segment
     activity_segment_pause_s: 0.25
-    activity_first_live_s: 1.10
-    activity_first_live_fallback_s: 1.50
-    activity_max_unflushed_s: 1.60
-    activity_min_flush_gap_s: 0.65
+    activity_first_live_s: 0.80
+    activity_first_live_fallback_s: 1.05
+    activity_max_unflushed_s: 1.30
+    activity_min_flush_gap_s: 0.35
     activity_live_motion_thresh: 0.08
     activity_suppress_early_none_s: 1.40
     activity_skip_stop_flush_if_emitted: true
-    # v12c first-label / judge-score calibration fixes (calibrated to Darvin JP5+JP6 logs):
-    # 1) Full-multimodal Flush #1 (1.10/1.50s) + 1.60/0.65s cadence (1.75x taper at Flush #3+)
-    #    replaces wasted skeleton-only Flush #1 while reducing total flushes/clip vs v12b.
-    # 2) Monotonic maturity score calibration ensures fuller multimodal flushes cleanly outrank
-    #    early prefixes under max-score ranking (fixing v12's 0.85x continuous_fallback penalty).
-    # 3) Live 'none' suppression + capped end-of-clip 'none' score (<=0.12) stops stretched JP6
-    #    standing lead-ins from poisoning actions[0] while preserving 0-FP protection on none clips.
+    # Include RGB on the first live prediction. Keep the later CPU refresh
+    # taper to limit repeated inference under concurrent playback.
     activity_cpu_first_live_ske: false
     activity_score_calibration: "evidence_rank"
     activity_suppress_live_none: true

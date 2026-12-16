@@ -1,25 +1,25 @@
-"""Cross-container shared TensorRT pose server over /dev/shm Unix sockets.
+"""Cross-container shared TensorRT pose server over Linux abstract Unix sockets.
 
 On 8 GB Jetson Orins (especially JP5.1.1 / CUDA 11.4 where one TensorRT 8.5
 deserialization costs ~1.59 GiB of host RAM), loading ten independent pose
 engines exhausts RAM and kills 7/10 workers. On JP6.1, ten independent CUDA
 contexts add ~2.5-3.0 GiB pressure and cause swap/CPU contention.
 
-With this module enabled (`shared_pose_rpc: true`), the first container to
-acquire an exclusive flock in /dev/shm becomes the single GPU leader:
+With this module enabled (`shared_pose_rpc: true`), workers in the same
+network namespace elect a leader by binding the RPC address before CUDA
+initialization. Each container may have its own /dev/shm.
   - One dedicated GPU worker thread loads and executes `VisionEngineSession`
     (preserving CUDA thread affinity across JP5 CUDA 11.4 and JP6 CUDA 12.2).
   - The other nine containers never import TensorRT or open a CUDA context:
     they letterbox frames on their own CPUs, send raw uint8 canvases over a
     persistent binary AF_UNIX stream (~0.3 ms IPC), and receive raw output
     tensors (~68 KB) to decode identically via `decode_poses`.
-  - If the leader ever exits or crashes, Linux drops its flock automatically
+  - If the leader ever exits or crashes, Linux releases the address automatically
     and a surviving client promotes itself to leader on the next call.
 """
 from __future__ import annotations
 
 import errno
-import fcntl
 import hashlib
 import json
 import logging
@@ -40,6 +40,8 @@ _OP_INFER_CANVAS = 2
 _OP_INFER_BLOB = 3
 _REQ_HDR = struct.Struct("<BIII")
 _STATUS_U32 = struct.Struct("<BI")
+_WAIT_FOR_PEERS = 2
+_PEERCRED = struct.Struct("3i")
 
 _DTYPE_TO_CODE = {
     np.dtype("float32"): 0,
@@ -63,6 +65,51 @@ def _engine_key(engine_path: str) -> str:
     except OSError:
         h.update(real.encode("utf-8"))
     return h.hexdigest()[:12]
+
+
+def _check_peer(conn: socket.socket) -> None:
+    # Abstract addresses lack filesystem permissions. PIDs can appear as 0
+    # across containers, so authorize by effective UID on both sides.
+    cred = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _PEERCRED.size)
+    if _PEERCRED.unpack(cred)[1] != os.geteuid():
+        raise PermissionError(errno.EACCES, "shared pose peer UID mismatch")
+
+
+def _await_peers(srv, worker_id, min_workers, deadline):
+    """Require a majority of the configured ten-worker run before loading.
+
+    The listener remains bound throughout. Each peer retries HELLO on the same
+    address until ready. Each worker ID counts once across retries.
+    """
+    if min_workers == 1:
+        return
+    members = {worker_id}
+    log.info("[pose/shared] waiting for %d distinct workers before GPU load", min_workers)
+    while len(members) < min_workers:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(
+                "shared pose reached %d/%d workers. Check network namespace and group. "
+                "Refusing isolated GPU load." % (len(members), min_workers)
+            )
+        srv.settimeout(min(remaining, 1.0))
+        try:
+            conn, _ = srv.accept()
+        except socket.timeout:
+            continue
+        with conn:
+            try:
+                _check_peer(conn)
+                conn.settimeout(min(remaining, 1.0))
+                op, member, _, length = _REQ_HDR.unpack(_recv_exact(conn, _REQ_HDR.size))
+                if op != _OP_HELLO or not member or length:
+                    continue
+                conn.sendall(_STATUS_U32.pack(_WAIT_FOR_PEERS, 0))
+                members.add(member)
+            except (OSError, EOFError):
+                continue
+    srv.settimeout(None)
+    log.info("[pose/shared] confirmed %d distinct workers before GPU load", len(members))
 
 
 def _recv_exact(sock: socket.socket, n: int) -> bytearray:
@@ -124,20 +171,21 @@ class _GpuPoseServer:
     def __init__(
         self,
         sock_path: str,
-        lock_fd: int,
+        listener: socket.socket,
         session_factory: Callable,
         load_slot: Optional[Callable] = None,
         release_heap: bool = False,
     ):
-        self._sock_path = sock_path
-        self._lock_fd = lock_fd
-        self._queue: queue.Queue = queue.Queue(maxsize=64)
+        # Admission and shutdown share one lock. Keep one extra slot for
+        # shutdown even if all 64 pending request slots are in use.
+        self._queue: queue.Queue = queue.Queue(maxsize=65)
+        self._admission = threading.Lock()
         self._ready = threading.Event()
         self._load_error: Optional[BaseException] = None
         self._closed = False
         self._conns_lock = threading.Lock()
         self._conns: set = set()
-        self._srv_sock: Optional[socket.socket] = None
+        self._srv_sock = listener
         self._in_w = 640
         self._in_h = 640
         self._input_dtype = np.dtype("float32")
@@ -151,15 +199,9 @@ class _GpuPoseServer:
             name="shared_pose_gpu",
             daemon=True,
         )
-        # Clear any stale socket left by an earlier crashed run before the 1-4s load starts.
-        try:
-            os.unlink(sock_path)
-        except FileNotFoundError:
-            pass
         self._gpu_thread.start()
         self._ready.wait()
         if self._load_error is not None:
-            self._release_lock()
             raise self._load_error
 
         self._hello_bytes = json.dumps({
@@ -171,30 +213,13 @@ class _GpuPoseServer:
             "metadata": self._metadata,
         }).encode("utf-8")
 
-        try:
-            try:
-                os.unlink(sock_path)
-            except FileNotFoundError:
-                pass
-            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            srv.bind(sock_path)
-            try:
-                os.chmod(sock_path, 0o666)
-            except OSError:
-                pass
-            srv.listen(64)
-            self._srv_sock = srv
-        except Exception:
-            self.close()
-            raise
-
         self._accept_thread = threading.Thread(
             target=self._accept_loop, name="shared_pose_accept", daemon=True
         )
         self._accept_thread.start()
         log.info(
             "[pose/shared] leader ready sock=%s input=%dx%d dtype=%s",
-            sock_path, self._in_w, self._in_h, self._input_dtype,
+            "@" + sock_path[1:], self._in_w, self._in_h, self._input_dtype,
         )
 
     def _gpu_loop(self, session_factory, load_slot, release_heap) -> None:
@@ -220,6 +245,11 @@ class _GpuPoseServer:
                 self._has_raw_engine = True
         except BaseException as exc:
             self._load_error = exc
+            if session is not None and hasattr(session, "close"):
+                try:
+                    session.close()
+                except Exception:
+                    log.debug("[pose/shared] startup cleanup error", exc_info=True)
             self._ready.set()
             return
         self._ready.set()
@@ -241,12 +271,15 @@ class _GpuPoseServer:
                 finally:
                     evt.set()
         finally:
-            if session is not None and hasattr(session, "close"):
-                try:
+            try:
+                if session is not None and hasattr(session, "close"):
                     session.close()
-                except Exception:
-                    log.debug("[pose/shared] session close error", exc_info=True)
-
+            except Exception:
+                log.debug("[pose/shared] session close error", exc_info=True)
+            finally:
+                # The GPU owner may outlive close()'s short join timeout.
+                # Hold the election address until this thread releases CUDA.
+                self._srv_sock.close()
 
     @property
     def input_size(self) -> tuple:
@@ -269,16 +302,22 @@ class _GpuPoseServer:
                 return []
         return list(names) if isinstance(names, (list, tuple)) else []
 
-    def _infer_blob(self, blob: np.ndarray) -> list:
-        if self._closed:
-            raise RuntimeError("shared pose server is closed")
+    def _submit(self, payload: np.ndarray, is_blob: bool) -> list:
         evt = threading.Event()
         box: dict = {}
-        self._queue.put((blob, True, evt, box))
+        with self._admission:
+            if self._closed:
+                raise RuntimeError("shared pose server is closed")
+            if self._queue.qsize() >= self._queue.maxsize - 1:
+                raise RuntimeError("shared pose queue is full")
+            self._queue.put_nowait((payload, is_blob, evt, box))
         evt.wait()
         if "error" in box:
             raise box["error"]
         return box["outputs"]
+
+    def _infer_blob(self, blob: np.ndarray) -> list:
+        return self._submit(blob, True)
 
     def _infer_canvas(self, canvas: np.ndarray) -> list:
         if self._closed:
@@ -286,13 +325,7 @@ class _GpuPoseServer:
         if self._has_raw_engine:
             from plugins.vision_runtime import to_blob
             return self._infer_blob(to_blob(canvas, self._input_dtype))
-        evt = threading.Event()
-        box: dict = {}
-        self._queue.put((canvas, False, evt, box))
-        evt.wait()
-        if "error" in box:
-            raise box["error"]
-        return box["outputs"]
+        return self._submit(canvas, False)
 
     def infer(self, frame: np.ndarray) -> tuple:
         from plugins.vision_runtime import letterbox
@@ -305,7 +338,15 @@ class _GpuPoseServer:
                 conn, _ = self._srv_sock.accept()
             except OSError:
                 break
+            try:
+                _check_peer(conn)
+            except OSError:
+                conn.close()
+                continue
             with self._conns_lock:
+                if self._closed:
+                    conn.close()
+                    break
                 self._conns.add(conn)
             threading.Thread(
                 target=self._handle_conn, args=(conn,), name="shared_pose_conn", daemon=True
@@ -366,30 +407,17 @@ class _GpuPoseServer:
             except OSError:
                 pass
 
-    def _release_lock(self) -> None:
-        fd = self._lock_fd
-        self._lock_fd = -1
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        srv = self._srv_sock
-        self._srv_sock = None
-        if srv is not None:
+        with self._admission:
+            if self._closed:
+                return
+            self._closed = True
+            # Wake accept before the GPU thread can close the descriptor.
             try:
-                srv.close()
+                self._srv_sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-        try:
-            os.unlink(self._sock_path)
-        except OSError:
-            pass
+            self._queue.put_nowait(None)
         with self._conns_lock:
             conns = list(self._conns)
             self._conns.clear()
@@ -402,22 +430,22 @@ class _GpuPoseServer:
                 c.close()
             except OSError:
                 pass
-        try:
-            self._queue.put_nowait(None)
-        except queue.Full:
-            pass
         if self._gpu_thread.is_alive():
             self._gpu_thread.join(timeout=5.0)
-        self._release_lock()
 
 
-def _connect_and_hello(sock_path: str, timeout_s: float = 5.0) -> tuple:
+def _connect_and_hello(sock_path: str, timeout_s: float = 5.0, worker_id: int = 0) -> tuple:
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         sock.settimeout(timeout_s)
         sock.connect(sock_path)
-        sock.sendall(_REQ_HDR.pack(_OP_HELLO, 0, 0, 0))
+        _check_peer(sock)
+        sock.sendall(_REQ_HDR.pack(_OP_HELLO, worker_id, 0, 0))
         status, length = _STATUS_U32.unpack(_recv_exact(sock, _STATUS_U32.size))
+        if status == _WAIT_FOR_PEERS:
+            raise BlockingIOError(errno.EAGAIN, "leader waiting for peers")
+        if length > 1024 * 1024:
+            raise ValueError("shared pose hello too large")
         body = bytes(_recv_exact(sock, length))
         if status != 0:
             raise RuntimeError("shared pose hello failed: %s" % body.decode("utf-8", errors="replace"))
@@ -441,12 +469,8 @@ class _RemoteSharedPoseClient:
         sock: socket.socket,
         info: dict,
         *,
-        engine_path: str,
         sock_path: str,
-        lock_path: str,
-        session_factory: Callable,
-        load_slot: Optional[Callable] = None,
-        release_heap: bool = False,
+        reopen: Callable,
         rpc_timeout_s: float = 15.0,
     ):
         self._lock = threading.Lock()
@@ -457,18 +481,13 @@ class _RemoteSharedPoseClient:
         self._has_raw_engine = bool(info.get("has_raw_engine", False))
         self._output_names = list(info.get("output_names") or [])
         self._metadata = dict(info.get("metadata") or {})
-        self._engine_path = engine_path
-        self._sock_path = sock_path
-        self._lock_path = lock_path
-        self._session_factory = session_factory
-        self._load_slot = load_slot
-        self._release_heap = release_heap
+        self._reopen = reopen
         self._rpc_timeout_s = float(rpc_timeout_s)
         self._promoted: Optional[_GpuPoseServer] = None
         self._closed = False
         log.info(
             "[pose/shared] client connected sock=%s input=%dx%d (zero local CUDA)",
-            sock_path, self._in_w, self._in_h,
+            "@" + sock_path[1:], self._in_w, self._in_h,
         )
 
     @property
@@ -503,15 +522,8 @@ class _RemoteSharedPoseClient:
 
     def _reconnect_or_promote_locked(self) -> None:
         self._drop_sock_locked()
-        handle = open_shared_pose_session(
-            self._engine_path,
-            session_factory=self._session_factory,
-            load_slot=self._load_slot,
-            release_heap=self._release_heap,
-            timeout_s=30.0,
-            shm_dir=os.path.dirname(self._sock_path),
-            rpc_timeout_s=self._rpc_timeout_s,
-        )
+        # Reuse the original group and worker ID, including its quorum.
+        handle = self._reopen(30.0)
         if isinstance(handle, _GpuPoseServer):
             self._promoted = handle
             self.role = "leader"
@@ -580,45 +592,56 @@ def open_shared_pose_session(
     timeout_s: float = 180.0,
     shm_dir: str = "/dev/shm",
     rpc_timeout_s: float = 15.0,
+    group: str = "",
+    worker_id: int = 0,
+    min_workers: int = 1,
 ):
-    """Elect one GPU leader across containers sharing `shm_dir`; others join as clients."""
-    os.makedirs(shm_dir, exist_ok=True)
-    key = _engine_key(engine_path)
-    lock_path = os.path.join(shm_dir, "phanthy-pose-rpc-%s.lock" % key)
-    sock_path = os.path.join(shm_dir, "phanthy-pose-rpc-%s.sock" % key)
-    deadline = time.monotonic() + max(5.0, float(timeout_s or 180.0))
+    """Bind once, before CUDA. Legacy shm_dir is accepted but never used for election."""
+    if not hasattr(socket, "SO_PEERCRED"):
+        raise RuntimeError("shared pose requires Linux abstract AF_UNIX and SO_PEERCRED")
+    if min_workers < 1 or not 0 <= worker_id <= 0xFFFFFFFF:
+        raise ValueError("invalid shared pose worker count or identifier")
+    if min_workers > 1 and (not worker_id or not group):
+        raise ValueError("shared pose quorum requires group and worker ID")
+    scope = hashlib.sha256(group.encode("utf8")).hexdigest()[:24]
+    sock_path = "\0phanthy-pose-v2-%s-%s" % (_engine_key(engine_path), scope)
 
-    while True:
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            acquired = True
-        except OSError as exc:
-            if exc.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
-                os.close(fd)
+    def elect(timeout):
+        deadline = time.monotonic() + float(timeout)
+        while True:
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                srv.bind(sock_path)
+            except OSError as exc:
+                srv.close()
+                if exc.errno != errno.EADDRINUSE:
+                    raise
+            else:
+                try:
+                    srv.listen(64)
+                    _await_peers(srv, worker_id, min_workers, deadline)
+                    return _GpuPoseServer(
+                        sock_path, srv, session_factory, load_slot=load_slot,
+                        release_heap=release_heap,
+                    )
+                except BaseException:
+                    srv.close()
+                    raise
+
+            try:
+                sock, info = _connect_and_hello(
+                    sock_path, timeout_s=max(0.01, deadline - time.monotonic()), worker_id=worker_id,
+                )
+            except PermissionError:
                 raise
-            os.close(fd)
-            acquired = False
-
-        if acquired:
-            return _GpuPoseServer(
-                sock_path, fd, session_factory, load_slot=load_slot, release_heap=release_heap
-            )
-
-        # Another container holds the leader lock; connect as a zero-CUDA client.
-        try:
-            sock, info = _connect_and_hello(sock_path, timeout_s=min(5.0, max(1.0, deadline - time.monotonic())))
+            except (OSError, EOFError):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("timed out waiting for shared pose leader @%s" % sock_path[1:])
+                time.sleep(0.10)
+                continue
             return _RemoteSharedPoseClient(
-                sock, info,
-                engine_path=engine_path,
-                sock_path=sock_path,
-                lock_path=lock_path,
-                session_factory=session_factory,
-                load_slot=load_slot,
-                release_heap=release_heap,
+                sock, info, sock_path=sock_path, reopen=elect,
                 rpc_timeout_s=rpc_timeout_s,
             )
-        except OSError:
-            if time.monotonic() >= deadline:
-                raise RuntimeError("timed out waiting for shared pose leader at %s" % sock_path)
-            time.sleep(0.10)
+
+    return elect(timeout_s)
