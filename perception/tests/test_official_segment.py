@@ -484,6 +484,83 @@ class OfficialSegmentTests(unittest.TestCase):
             assert _wait_until(lambda: body_engine.calls >= 1, timeout=1.5)
             plugin.dispatch("pose", {"action": "stop"})
 
+    def test_fresh_rgb_every_sparse_pose_and_bounded_fast_crops(self):
+        for enabled in (True, False):
+            plugin, _ = _plugin({
+                "action_backend": "official126",
+                "official_action_manifest": str(self.root / "artifact.json"),
+                "activity_mode": "segment",
+                "activity_fresh_rgb": enabled,
+                "activity_fresh_refresh": enabled,
+                "max_persons": 1,
+            })
+            with patch("plugins.official_action._OnnxEngine", return_value=_FakeBodyEngine()):
+                plugin.dispatch("pose", {"action": "start"})
+                try:
+                    node = next(iter(plugin._nodes.values()))
+                    node._segment_backend._rgb_engine = _FakeRgbEngine()
+                    self.assertEqual(node._segment_buffer._fresh_refresh, enabled)
+                    for offset in (0., 0.225, 0.45, 0.46, 0.47, 0.55):
+                        t = 100.0 + offset
+                        node._process_frame(frame_bytes(), t, "header", ingress_mono=t)
+                    self.assertEqual(node._rgb_patch_count, 4 if enabled else 2)
+                finally:
+                    plugin.dispatch("pose", {"action": "stop"})
+
+    def test_fresh_refresh_uses_real_ingress_and_resets_cadence(self):
+        for enabled, pose_ms in ((True, 28.0), (False, 28.0), (True, 225.0)):
+            buf = SegmentObservationBuffer(quiet_s=0.25, fresh_refresh=enabled)
+            for tick in range(10):
+                packet = 100.0 + tick * 0.05
+                buf.note_ingress(packet)
+            end = packet + pose_ms / 1000.0
+            buf.record_observation(packet, end, [], [], [], (480, 640), pose_ms=pose_ms)
+            if enabled and pose_ms < 125.0:
+                self.assertIsNone(buf.pop_for_flush(packet + 0.07))
+                self.assertLess(buf.next_timeout_s(end), 0.08)
+                self.assertIsNone(buf.pop_for_flush(packet + 0.1, allow_quiet=False))
+                self.assertEqual(buf.pop_for_flush(packet + 0.1)[1], "quiet_confirm")
+            else:
+                self.assertIsNone(buf.pop_for_flush(end + 0.1))
+                self.assertEqual(buf.pop_for_flush(end + 0.26)[1], "quiet_confirm")
+            buf.reset()
+            buf.note_ingress(110.0)
+            buf.record_observation(110., 110.02, [], [], [], (480, 640), pose_ms=28.)
+            self.assertIsNone(buf.pop_for_flush(110.1))
+
+    def test_fresh_refresh_cooldown_taper_and_generation(self):
+        for enabled in (False, True):
+            buf = SegmentObservationBuffer(
+                first_live_s=0.8, min_flush_gap_s=0.35, fresh_refresh=enabled)
+
+            def observe(t):
+                buf.record_observation(t, t, [], [], [], (480, 640), pose_ms=225.)
+                flushed = buf.pop_for_flush(t, max_unflushed_s=1.3, allow_quiet=False)
+                return flushed[1] if flushed else None
+
+            self.assertIsNone(observe(100.0))
+            self.assertEqual(observe(100.9), "live_segment")
+            buf.note_flush_done(101.3, prediction_id=4, prediction_prob=0.25)
+            self.assertIsNone(observe(101.4))
+            self.assertIsNone(observe(101.6))  # before post-completion cooldown
+            if not enabled:
+                self.assertIsNone(observe(101.8))
+                self.assertEqual(observe(102.3), "continuous_fallback")
+                continue
+            self.assertEqual(observe(101.8), "continuous_fallback")
+            buf.note_flush_done(102.2, prediction_id=4, prediction_prob=0.85)
+            self.assertIsNone(observe(102.8))
+            self.assertIsNone(observe(103.3))  # confident repeat retains 1.75x taper
+            self.assertEqual(observe(104.1), "continuous_fallback")
+            gen = buf.generation
+            buf.reset()
+            self.assertIsNone(observe(110.0))
+            self.assertEqual(observe(110.9), "live_segment")
+            buf.note_flush_done(111.3, prediction_id=4, prediction_prob=0.25)
+            buf.note_flush_done(111.5, prediction_id=4, prediction_prob=0.99, generation=gen)
+            self.assertIsNone(observe(111.4))
+            self.assertEqual(observe(111.8), "continuous_fallback")
+
     def test_v9_motion_aware_live_flush_and_min_flush_gap(self):
         from plugins.official_segment import SegmentObservationBuffer
 
@@ -2230,6 +2307,22 @@ class OfficialSegmentTests(unittest.TestCase):
         self.assertEqual((len(node_r._tracker.tracks), node_r._last_live_track_ids), (1, {}))
         plugin_r.dispatch("pose", {"action": "stop"})
 
+    def test_evidence_count_strictly_orders_rgb_prefixes_after_rounding(self):
+        from plugins.official_segment import _evidence_count_score
+
+        def score(trigger, n, p, rgb=True):
+            return round(_evidence_count_score(trigger, rgb, n, p), 4)
+
+        first, more = "live_segment", "continuous_fallback"
+        self.assertLess(score(first, 99, 1., rgb=False), score(first, 1, 0.))
+        self.assertLess(score(first, 99, 1.), score(more, 1, 0.))
+        for n in range(1, 601):
+            self.assertLess(score(more, n, 1.), score(more, n + 1, 0.))
+        self.assertLess(score(more, 10, 0.), score(more, 10, 1.))
+        self.assertLess(score(more, 900, 1.), score("quiet_confirm", 1, 0.))
+        plugin, _ = _plugin({"activity_score_calibration": "evidence_count"})
+        self.assertEqual(plugin._merged_config("sim")["activity_score_calibration"], "evidence_count")
+
     def test_v12c_monotonic_score_calibration_and_live_none_suppression(self):
         import yaml
         from plugins.official_action import OfficialActionBackend
@@ -2329,7 +2422,7 @@ class OfficialSegmentTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 PosePerceptionPlugin({"activity_none_score_cap": bad_cap}, "robot", _StubExec())
 
-        # 4b. evidence_rank strictly orders fuller flushes above overconfident early prefixes
+        # 4b. evidence_rank increases with pose count at the same confidence.
         seg_er = OfficialSegmentMultimodalBackend(
             act_be, rgb_engine=rgb_be, score_calibration="evidence_rank", none_score_cap=0.12
         )
@@ -2343,6 +2436,19 @@ class OfficialSegmentTests(unittest.TestCase):
         self.assertLess(e_cf15, e_cf55)
         self.assertLess(e_cf55, e_quiet)
         self.assertGreaterEqual(e_quiet, 0.84)
+
+        # A forced drop in probability can outweigh one new observation
+        # under evidence_rank. The opt-in mode gives that observation priority.
+        seg_ec = OfficialSegmentMultimodalBackend(
+            act_be, rgb_engine=rgb_be, score_calibration="evidence_count", none_score_cap=0.12
+        )
+        high_prob = seg_ec.recognize_segment(_recs(15), trigger="continuous_fallback")
+        rgb_be.logits.fill(0.0)
+        low_prob = seg_ec.recognize_segment(_recs(16), trigger="continuous_fallback")
+        e_cf16 = seg_er.recognize_segment(_recs(16), trigger="continuous_fallback")
+        self.assertLess(low_prob["prediction_prob"], high_prob["prediction_prob"])
+        self.assertLess(e_cf16["activity"]["score"], e_cf15)
+        self.assertGreater(low_prob["activity"]["score"], high_prob["activity"]["score"])
 
         cfg_yaml = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.yaml").read_text())["plugins"]["pose"]
         self.assertTrue(cfg_yaml["shared_pose_rpc"])

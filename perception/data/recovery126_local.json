@@ -1,26 +1,26 @@
 {
-  "revision": "full6-full6-local",
+  "revision": "v17-full6-mixed80-rgb-action-local",
   "taxonomy_sha256": "1b2d18cc674dee07e8b213cf7ac98e6301a88d52d13fdc3219eafbeb0869c242",
   "files": {
     "action126.onnx": {
-      "size": 3300952,
-      "sha256": "fa8c1616e73d86fe4b2b4b31b286862409307d4fdb32338a4044dd1ea560f6c5"
+      "sha256": "bd9e55294163eb9c853fff248d90a422c4452e3c59e6dca744f2023ece61a0fe",
+      "size": 3321378
     },
     "artifact.json": {
-      "size": 18231,
-      "sha256": "309e63cf00dd3984416db9e8dd9ba4b68639fa9cdd2f547428ae16a2101296db"
+      "sha256": "799ec28cd2172b225df5c8e64162f32fc651153bf42aaff4e075135c434ca3d8",
+      "size": 18231
     },
     "calibration.json": {
-      "size": 822,
-      "sha256": "b582fd84143c31b09f175e3a51604a1eb81742d286102beccffda26894e3a3ac"
+      "sha256": "b54f371d2fee05716d9e1f38e1ae992c9194a468fa6e0f3926a49f60a70444d9",
+      "size": 1172
     },
     "rgb126.onnx": {
-      "size": 1754191,
-      "sha256": "11ad945b7bd0b80e9a1bb318828a2a2cfd7378bd3ae2edbcbdfd81349b865265"
+      "sha256": "2b6a75902be3cf5252131e2f7d40ebb279af94681328f2c7cb4359d3189f7c0f",
+      "size": 1784393
     },
     "router_calibration.json": {
-      "size": 2820,
-      "sha256": "5bcbeb11e10c572204aae9510c194480986517a91d7a4ef42fa18319df8cbf6a"
+      "sha256": "2bd7da8d123922e26e43910a0e4943c9706756c9e16d229919064bd4e3cb8e0c",
+      "size": 3170
     }
   }
 }

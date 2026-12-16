@@ -243,11 +243,10 @@ def _keypoint_level(value) -> str:
 def _parse_score_calibration(value) -> str:
     if value is None:
         return "legacy"
-    if not isinstance(value, str):
-        raise ValueError(f"activity_score_calibration must be 'legacy', 'monotonic', or 'evidence_rank', got {value!r}")
-    cal = value.strip().lower() or "legacy"
-    if cal not in ("legacy", "monotonic", "evidence_rank"):
-        raise ValueError(f"activity_score_calibration must be 'legacy', 'monotonic', or 'evidence_rank', got {value!r}")
+    cal = (value.strip().lower() or "legacy") if isinstance(value, str) else None
+    if cal not in ("legacy", "monotonic", "evidence_rank", "evidence_count"):
+        raise ValueError("activity_score_calibration must be 'legacy', 'monotonic', "
+                         f"'evidence_rank', or 'evidence_count', got {value!r}")
     return cal
 
 
@@ -524,6 +523,8 @@ class _PoseNode(Node):
                  activity_skip_stop_flush_if_emitted: bool = False,
                  activity_gpu_cadence: Optional[dict] = None,
                  activity_cpu_first_live_ske: bool = False,
+                 activity_fresh_refresh: bool = False,
+                 activity_fresh_rgb: bool = False,
                  activity_suppress_live_none: bool = False,
                  activity_carry_min_span_s: float = 0.0,
                  activity_none_min_span_s: float = 0.0,
@@ -575,6 +576,7 @@ class _PoseNode(Node):
         self._activity_skip_stop_flush_if_emitted = bool(activity_skip_stop_flush_if_emitted)
         self._activity_gpu_cadence = dict(activity_gpu_cadence) if activity_gpu_cadence else None
         self._activity_cpu_first_live_ske = bool(activity_cpu_first_live_ske)
+        self._activity_fresh_rgb = bool(activity_fresh_rgb)
         self._activity_suppress_live_none = bool(activity_suppress_live_none)
         self._activity_carry_min_span_s = max(0.0, float(activity_carry_min_span_s or 0.0))
         self._activity_none_min_span_s = max(0.0, float(activity_none_min_span_s or 0.0))
@@ -608,6 +610,7 @@ class _PoseNode(Node):
                 skip_stop_flush_if_emitted=self._activity_skip_stop_flush_if_emitted,
                 gpu_cadence=self._activity_gpu_cadence,
                 cpu_first_live_ske=self._activity_cpu_first_live_ske,
+                fresh_refresh=activity_fresh_refresh,
             )
             if getattr(self._segment_backend, "is_gpu_accelerated", False):
                 self._segment_buffer.set_gpu_fast_mode(True)
@@ -1195,6 +1198,11 @@ class _PoseNode(Node):
             rgb_patch = None
             crop_hw = int(getattr(self._segment_backend, "crop_hw", 0) or 0)
             mono_now = float(ingress_mono if ingress_mono is not None else time.monotonic())
+            if not is_gpu and getattr(self, "_activity_fresh_rgb", False):
+                # Take every sparse pose. On faster cameras, choose the sample
+                # nearest 100 ms using the last observed processing time, while
+                # keeping at least 60 ms between crops. No decoded frame cache.
+                rgb_gap_s = max(0.060, 0.10 - 0.5 * pose_ms / 1000.0)
             if crop_hw > 0 and (
                 self._rgb_patch_count == 0 or (mono_now - self._last_rgb_patch_mono) >= rgb_gap_s
             ):
@@ -1440,6 +1448,8 @@ class _PoseNode(Node):
                 seg_buf.note_flush_done(
                     done_mono,
                     published=bool(act),
+                    prediction_id=act.get("official_id"),
+                    prediction_prob=result.get("prediction_prob", 0.0),
                     generation=seg_gen,
                     trigger=trigger,
                     obs_count=len(records),
@@ -2124,6 +2134,8 @@ class PosePerceptionPlugin:
             plugin_cfg.get("activity_skip_stop_flush_if_emitted", False))
         self._activity_cpu_first_live_ske = bool(
             plugin_cfg.get("activity_cpu_first_live_ske", False))
+        self._activity_fresh_refresh = bool(plugin_cfg.get("activity_fresh_refresh", False))
+        self._activity_fresh_rgb = bool(plugin_cfg.get("activity_fresh_rgb", False))
         self._activity_score_calibration = _parse_score_calibration(
             plugin_cfg.get("activity_score_calibration", "legacy"))
         self._activity_suppress_live_none = bool(
@@ -2251,6 +2263,10 @@ class PosePerceptionPlugin:
                 "activity_skip_stop_flush_if_emitted", self._activity_skip_stop_flush_if_emitted)),
             "activity_cpu_first_live_ske": bool(icfg.get(
                 "activity_cpu_first_live_ske", self._activity_cpu_first_live_ske)),
+            "activity_fresh_refresh": bool(icfg.get(
+                "activity_fresh_refresh", self._activity_fresh_refresh)),
+            "activity_fresh_rgb": bool(icfg.get(
+                "activity_fresh_rgb", self._activity_fresh_rgb)),
             "activity_score_calibration": _parse_score_calibration(
                 icfg["activity_score_calibration"] if "activity_score_calibration" in icfg else self._activity_score_calibration),
             "activity_suppress_live_none": bool(icfg.get(
@@ -2847,6 +2863,8 @@ class PosePerceptionPlugin:
             merged.get("darvin_candidate"),
             merged.get("official_action_manifest"),
             bool(merged.get("activity_use_tensorrt", False)),
+            bool(merged.get("activity_fresh_rgb", False)),
+            bool(merged.get("activity_fresh_refresh", False)),
             merged.get("activity_score_calibration"),
             float(merged.get("activity_none_score_cap", 0.0) or 0.0),
             float(merged.get("activity_none_min_prob", 0.0) or 0.0),
@@ -2944,6 +2962,8 @@ class PosePerceptionPlugin:
                 activity_skip_stop_flush_if_emitted=merged["activity_skip_stop_flush_if_emitted"],
                 activity_gpu_cadence=merged["activity_gpu_cadence"],
                 activity_cpu_first_live_ske=merged["activity_cpu_first_live_ske"],
+                activity_fresh_refresh=merged["activity_fresh_refresh"],
+                activity_fresh_rgb=merged["activity_fresh_rgb"],
                 activity_suppress_live_none=merged["activity_suppress_live_none"],
                 activity_carry_min_span_s=merged["activity_carry_min_span_s"],
                 activity_none_min_span_s=merged["activity_none_min_span_s"],
@@ -3624,6 +3644,10 @@ class PosePerceptionPlugin:
             self._activity_skip_stop_flush_if_emitted = bool(cfg["activity_skip_stop_flush_if_emitted"])
         if "activity_cpu_first_live_ske" in cfg:
             self._activity_cpu_first_live_ske = bool(cfg["activity_cpu_first_live_ske"])
+        if "activity_fresh_refresh" in cfg:
+            self._activity_fresh_refresh = bool(cfg["activity_fresh_refresh"])
+        if "activity_fresh_rgb" in cfg:
+            self._activity_fresh_rgb = bool(cfg["activity_fresh_rgb"])
         if "activity_score_calibration" in cfg:
             self._activity_score_calibration = _parse_score_calibration(cfg["activity_score_calibration"])
         if "activity_suppress_live_none" in cfg:

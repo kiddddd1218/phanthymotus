@@ -64,6 +64,26 @@ def _build_router_group_masks() -> np.ndarray:
 _ROUTER_GROUP_MASKS = _build_router_group_masks()
 
 
+def _evidence_count_score(trigger: str, used_rgb: bool, count: int, prob: float) -> float:
+    """Rank prediction stages, then use the amount of observed action.
+
+    Scores are published at four decimals. Allocate six increments per
+    additional usable pose in a continuous RGB prediction, with four of
+    those for confidence. Even a drop from probability one to zero cannot
+    reverse the ordering for a growing prefix. The count saturates at the
+    size of a 30 s window sampled at 20 Hz including both endpoints.
+    """
+    if trigger in ("contended_safety_ske", "contended_safety_mm"):
+        return 0.10 + 0.05 * prob
+    if not used_rgb:
+        return 0.17 + 0.04 * min(1.0, count / 20.0) + 0.05 * prob
+    if trigger in ("live_segment", "live_segment_ske"):
+        return 0.28 + 0.09 * min(1.0, count / 25.0) + 0.06 * prob
+    if trigger == "continuous_fallback":
+        return 0.45 + 0.0006 * min(count, 601) + 0.0004 * prob
+    return 0.84 + 0.15 * prob
+
+
 class _LiteSkeletonFrame:
     __slots__ = ("t", "box", "keypoints", "image_size", "height")
 
@@ -98,6 +118,7 @@ class SegmentObservationBuffer:
         skip_stop_flush_if_emitted: bool = False,
         gpu_cadence: Optional[dict] = None,
         cpu_first_live_ske: bool = False,
+        fresh_refresh: bool = False,
     ):
         self.quiet_s = max(0.05, float(quiet_s))
         self.max_s = max(2.0, float(max_s))
@@ -110,6 +131,8 @@ class SegmentObservationBuffer:
         self.skip_stop_flush_if_emitted = bool(skip_stop_flush_if_emitted)
         self._gpu_cadence = dict(gpu_cadence) if gpu_cadence else None
         self._cpu_first_live_ske = bool(cpu_first_live_ske)
+        self._fresh_refresh = bool(fresh_refresh)
+        self._reset_refresh_state()
         self._cpu_ske_attempted = False
         self._cpu_ske_published = False
         self._cpu_mm2_attempted = False
@@ -138,6 +161,14 @@ class SegmentObservationBuffer:
         self._max_motion_disp = 0.0
         self._motion_frames = 0
 
+    def _reset_refresh_state(self) -> None:
+        self._last_packet_mono = 0.0
+        self._packet_intervals = deque(maxlen=6)
+        self._last_action_s = 0.0
+        self._prediction_id = None
+        self._prediction_prob = 0.0
+        self._stable_prediction = False
+
     def set_gpu_fast_mode(self, enabled: bool) -> None:
         with self._lock:
             self._gpu_fast_mode = bool(enabled) and (self._gpu_cadence is not None)
@@ -149,6 +180,11 @@ class SegmentObservationBuffer:
 
     def note_ingress(self, now_mono: float) -> None:
         with self._lock:
+            if self._fresh_refresh:
+                now = float(now_mono)
+                if 0.0 < self._last_packet_mono < now:
+                    self._packet_intervals.append(now - self._last_packet_mono)
+                self._last_packet_mono = now
             if self._last_ingress_mono <= 0.0:
                 self._first_ingress_mono = float(now_mono)
             self._last_ingress_mono = float(now_mono)
@@ -168,6 +204,8 @@ class SegmentObservationBuffer:
         trigger: Optional[str] = None,
         obs_count: Optional[int] = None,
         obs_seq: Optional[int] = None,
+        prediction_id: Optional[int] = None,
+        prediction_prob: float = 0.0,
     ) -> None:
         """Record async flush completion so min_flush_gap_s caps CPU ORT duty cycle."""
         with self._lock:
@@ -177,6 +215,16 @@ class SegmentObservationBuffer:
             if t_done > self._last_flush_done_mono:
                 self._last_flush_done_mono = t_done
             did_publish = (not suppressed_early_none) if published is None else bool(published)
+            if self._fresh_refresh and self._last_flush_mono > 0.0:
+                # Measure queueing and inference together. Inference time
+                # alone understates the duty cycle with multiple workers.
+                self._last_action_s = max(0.0, t_done - self._last_flush_mono)
+                self._stable_prediction = bool(
+                    did_publish and prediction_id is not None
+                    and self._prediction_id == prediction_id and prediction_prob >= 0.55
+                )
+                self._prediction_id = prediction_id if did_publish else None
+                self._prediction_prob = float(prediction_prob) if did_publish else 0.0
             if did_publish:
                 self._published_for_segment += 1
                 if trigger == "live_segment_ske":
@@ -314,13 +362,27 @@ class SegmentObservationBuffer:
         """
         return [list(rec) for rec in self._records]
 
+    def _quiet_deadline_locked(self) -> float:
+        deadline = self._last_ingress_mono + self.quiet_s
+        if (
+            self._fresh_refresh and not self._gpu_fast_mode
+            and self._ewma_pose_ms < 125.0
+            and len(self._packet_intervals) == self._packet_intervals.maxlen
+        ):
+            # The original idle timer starts after pose processing. On a
+            # regular stream start at the last camera arrival instead. Leave
+            # room for delivery jitter, keeping the original deadline as a cap.
+            pause = max(0.075, 1.5 * max(self._packet_intervals) + 0.012)
+            deadline = min(deadline, self._last_packet_mono + pause)
+        return deadline
+
     def next_timeout_s(self, now_mono: float, default_s: float = 0.25) -> float:
         with self._lock:
             if not self._records or self._last_ingress_mono <= 0.0:
                 return default_s
             if self._obs_seq <= self._last_quiet_attempted_seq and (self._last_emitted_was_quiet or self._quiet_fail_count >= 2):
                 return default_s
-            rem = (self._last_ingress_mono + self.quiet_s) - float(now_mono)
+            rem = self._quiet_deadline_locked() - float(now_mono)
             return max(0.005, min(default_s, rem))
 
     def pop_for_flush(
@@ -370,7 +432,10 @@ class SegmentObservationBuffer:
                 return snap, "stop_flush", gen, seq
 
             quiet_elapsed = float(now_mono) - self._last_ingress_mono
-            if allow_quiet and self._last_ingress_mono > 0.0 and quiet_elapsed >= self.quiet_s:
+            if allow_quiet and self._last_ingress_mono > 0.0 and (
+                quiet_elapsed >= self.quiet_s
+                or (self._fresh_refresh and float(now_mono) >= self._quiet_deadline_locked())
+            ):
                 new_obs = seq > self._last_quiet_attempted_seq
                 retry_quiet = (
                     seq > self._last_quiet_published_seq
@@ -400,6 +465,7 @@ class SegmentObservationBuffer:
                     self._last_quiet_published_seq = 0
                     self._quiet_fail_count = 0
                     self._generation += 1
+                    self._reset_refresh_state()
                     self._anchor_kp = None
                     self._anchor_bh = 0.0
                     self._anchor_wh = None
@@ -517,6 +583,21 @@ class SegmentObservationBuffer:
             )
             eff_gap = min(eff_min_gap_base, 0.35) if early_cpu_mm2 else (eff_min_gap_base * taper)
             eff_max_unf = eff_max_unf_base * taper
+            if (
+                self._fresh_refresh and not gcfg and not self._cpu_first_live_ske
+                and self._emitted_for_segment > 0 and not self._last_emitted_was_quiet
+                and not self._stable_prediction
+                and (self._last_action_s >= 0.15 or self._ewma_pose_ms >= 125.0)
+            ):
+                # A sparse or expensive stream can end before a quiet verdict
+                # returns. Give an uncertain prefix a second look after at
+                # least two more observations. Keep the minimum post-call gap
+                # and budget ~1/3 of the interval for other work under load.
+                # Confident repeat predictions retain the original taper.
+                target = 1.00 if self._prediction_prob >= 0.75 else 0.68
+                target += min(0.65, 0.24 * (self._emitted_for_segment - 1))
+                eff_max_unf = min(eff_max_unf, max(target, 1.50 * self._last_action_s))
+                eff_gap = max(eff_min_gap_base, min(eff_gap, 0.5 * self._last_action_s))
             post_done_ok = (
                 eff_gap <= 0.0
                 or self._last_flush_done_mono <= 0.0
@@ -560,6 +641,7 @@ class SegmentObservationBuffer:
             self._last_quiet_published_seq = 0
             self._quiet_fail_count = 0
             self._generation += 1
+            self._reset_refresh_state()
             self._ewma_pose_ms = 0.0
             self._anchor_kp = None
             self._anchor_bh = 0.0
@@ -1108,9 +1190,10 @@ class OfficialSegmentMultimodalBackend:
         elif isinstance(score_calibration, str):
             cal = score_calibration.strip().lower() or "legacy"
         else:
-            raise ValueError("score_calibration must be a string ('legacy' or 'monotonic'), got %r" % (score_calibration,))
-        if cal not in ("legacy", "monotonic", "evidence_rank"):
-            raise ValueError("score_calibration must be 'legacy', 'monotonic', or 'evidence_rank', got %r" % (score_calibration,))
+            raise ValueError("score_calibration must be a string, got %r" % (score_calibration,))
+        if cal not in ("legacy", "monotonic", "evidence_rank", "evidence_count"):
+            raise ValueError("score_calibration must be 'legacy', 'monotonic', 'evidence_rank', "
+                             "or 'evidence_count', got %r" % (score_calibration,))
         self._score_calibration = cal
         if none_score_cap is None:
             cap_val = 1.0
@@ -1549,7 +1632,9 @@ class OfficialSegmentMultimodalBackend:
                 best_idx = best_real_idx
                 none_suppressed = True
         best_score = float(final_probs[best_idx])
-        if self._score_calibration == "evidence_rank":
+        if self._score_calibration == "evidence_count":
+            best_score = _evidence_count_score(trigger, used_rgb, obs_count, best_score)
+        elif self._score_calibration == "evidence_rank":
             if trigger in ("contended_safety_ske", "contended_safety_mm"):
                 best_score = 0.15 + 0.10 * best_score
             elif not used_rgb:
@@ -1600,6 +1685,7 @@ class OfficialSegmentMultimodalBackend:
         self.last_error = None
         return {
             "activity": activity,
+            "prediction_prob": float(final_probs[best_idx]),
             "boxes": np.asarray([snap_box], dtype=np.float32),
             "scores": np.asarray([snap_score], dtype=np.float32),
             "keypoints": np.asarray([snap_kp], dtype=np.float32),

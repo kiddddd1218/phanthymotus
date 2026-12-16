@@ -301,9 +301,11 @@ plugins:
     activity_live_motion_thresh: 0.08
     activity_suppress_early_none_s: 1.40
     activity_skip_stop_flush_if_emitted: true
-    # Include RGB on the first live prediction. Keep the later CPU refresh
-    # taper to limit repeated inference under concurrent playback.
+    # Include RGB from the first prediction. Refresh uncertain prefixes
+    # sooner, then taper when successive predictions agree.
     activity_cpu_first_live_ske: false
+    activity_fresh_refresh: true
+    activity_fresh_rgb: true
     activity_score_calibration: "evidence_rank"
     activity_suppress_live_none: true
     activity_none_score_cap: 0.12
