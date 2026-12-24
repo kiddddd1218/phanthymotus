@@ -731,8 +731,8 @@ ENV LD_LIBRARY_PATH="/opt/whisper-turbo/lib:${LD_LIBRARY_PATH}"
 # binaries + wrappers are pinned in the JuiceFS HTTP release (no compile step needed).
 ARG QWEN3_ASR=1
 ARG QWEN3_RELEASE_BASE=http://172.28.4.81:34567/wangxinghong/asr/releases
-ARG QWEN3_RELEASE_REVISION=v13-qwen3-06b-fast-20261214-r1
-ARG QWEN3_MANIFEST_SHA256=5c43e2b4fd0c86c8b9ec6cb33d57910db4e6281ce3aa9f4c1e67f0447b38a4a1
+ARG QWEN3_RELEASE_REVISION=v14-qwen3-06b-yue-lid0-20261224-r1
+ARG QWEN3_MANIFEST_SHA256=125b40b728788288e8a6fd0d9a137d961423f6dbef28fc23628cca5776574ca2
 COPY perception/utils/install_qwen3_asr.py /tmp/install_qwen3_asr.py
 COPY perception/native/qwen3-asr/ /work/native/qwen3-asr/
 RUN if [ "${QWEN3_ASR}" = "1" ]; then \

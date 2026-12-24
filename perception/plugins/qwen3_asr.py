@@ -35,6 +35,7 @@ LANGUAGES = ("zh", "en", "ja", "th", "ru", "fr", "de", "es")
 LANG_NAME_TO_CODE = {
     "chinese": "zh", "english": "en", "japanese": "ja", "thai": "th",
     "russian": "ru", "french": "fr", "german": "de", "spanish": "es", "none": "none",
+    "cantonese": "yue", "yue": "yue",
     "zh": "zh", "en": "en", "ja": "ja", "th": "th",
     "ru": "ru", "fr": "fr", "de": "de", "es": "es",
 }
@@ -255,7 +256,7 @@ class Qwen3ASRAdapter:
         env.setdefault("CUDA_MODULE_LOADING", "LAZY")
         env.setdefault("GGML_CUDA_DISABLE_GRAPHS", "1")
         env.setdefault("QWEN3_FAST_LID", "1")
-        env.setdefault("QWEN3_LID8", "1")
+        env.setdefault("QWEN3_LID8", "0")
         env.setdefault("QWEN3_MIN_KV", "512")
         env.setdefault("QWEN3_EN_SCALE", str(self._en_scale))
         env.setdefault("QWEN3_EN_MIN_P2", str(self._en_min_p2))

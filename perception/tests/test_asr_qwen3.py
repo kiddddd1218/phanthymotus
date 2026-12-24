@@ -176,3 +176,30 @@ def test_installer_jp511_requires_cuda_compat(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["install_qwen3_asr.py", "--base-url", "http://127.0.0.1:9", "--revision", "r1", "--jp", "511"])
     with pytest.raises(RuntimeError, match="cuda_runtime_packages.jp511"):
         inst.main()
+
+
+def test_qwen3_defaults_lid8_zero_and_handles_cantonese(tmp_path, monkeypatch):
+    worker = tmp_path / "worker"
+    env_log = tmp_path / "env.json"
+    worker.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        f"open({str(env_log)!r}, 'w').write(json.dumps({{'QWEN3_FAST_LID': os.environ.get('QWEN3_FAST_LID'), 'QWEN3_LID8': os.environ.get('QWEN3_LID8')}}))\n"
+        "print(json.dumps({'ready': True, 'gpu': True, 'load_s': 0.01, 'hwm_mib': 100.0}), flush=True)\n"
+        "for _ in sys.stdin:\n"
+        "    print(json.dumps({'text': '唔該晒', 'lang': 'Cantonese', 'truncated': False, 'error': ''}), flush=True)\n",
+        encoding="utf-8",
+    )
+    worker.chmod(0o755)
+    (tmp_path / "model.gguf").write_bytes(b"GGUF")
+    monkeypatch.setenv("QWEN3_ASR_WORKER", str(worker))
+    monkeypatch.delenv("QWEN3_FAST_LID", raising=False)
+    monkeypatch.delenv("QWEN3_LID8", raising=False)
+    adapter = Qwen3ASRAdapter(str(tmp_path), "gpu", 2)
+    try:
+        text, tags = adapter.transcribe_rich(_wav_bytes(amplitude=5000), "auto")
+    finally:
+        adapter.close()
+    assert json.loads(env_log.read_text()) == {"QWEN3_FAST_LID": "1", "QWEN3_LID8": "0"}
+    assert text == "唔該晒"
+    assert tags == {}
