@@ -729,7 +729,7 @@ ENV LD_LIBRARY_PATH="/opt/whisper-turbo/lib:${LD_LIBRARY_PATH}"
 # ggml 1.1.0, Fast-LID8, <|endoftext|> EOS fix, 616 MB), layered on the icefall
 # release above (for numeric FST grammar). Prebuilt aarch64 sm_87 static worker
 # binaries + wrappers are pinned in the JuiceFS HTTP release (no compile step needed).
-ARG QWEN3_ASR=1
+ARG QWEN3_ASR=0
 ARG QWEN3_RELEASE_BASE=http://172.28.4.81:34567/wangxinghong/asr/releases
 ARG QWEN3_RELEASE_REVISION=v14-qwen3-17b-yue-lid0-20261224-r1
 ARG QWEN3_MANIFEST_SHA256=0e10e4d40ccfa46f8f17263bb71d4da31a96d17dd5191a8c5f02548fb0dd0c42
@@ -762,6 +762,21 @@ RUN if [ "${QWEN3_ASR}" = "1" ]; then \
     fi
 ENV LD_LIBRARY_PATH="/opt/qwen3-asr/lib:${LD_LIBRARY_PATH}"
 ENV CUDA_MODULE_LOADING=LAZY
+
+# SenseVoice-Small WiSE-FT a=0.35 INT8 ONNX (238.2 MB <300MB, zh/en/yue + lang tags, JP5+JP6 CPU)
+ARG SENSEVOICE_V16=1
+ARG SENSEVOICE_RELEASE_BASE=http://172.28.4.81:34567/wangxinghong/asr/releases
+ARG SENSEVOICE_RELEASE_REVISION=v16-sensevoice-wise35-int8-20261230-r1
+ARG SENSEVOICE_MANIFEST_SHA256=e857f5ff476d7ece9efa190bf7a54ae106501342caec059e62ce210fbe67b0fe
+COPY perception/utils/install_sensevoice_v16.py /tmp/install_sensevoice_v16.py
+RUN if [ "${SENSEVOICE_V16}" = "1" ]; then \
+      python3 /tmp/install_sensevoice_v16.py \
+        --base-url "${SENSEVOICE_RELEASE_BASE}" \
+        --revision "${SENSEVOICE_RELEASE_REVISION}" \
+        --manifest-sha256 "${SENSEVOICE_MANIFEST_SHA256}" \
+        --destination /opt/asr-models/sensevoice && \
+      python3 -c "import yaml; p='/work/config.yaml'; cfg=yaml.safe_load(open(p)); [v.update(enabled=(k=='asr')) for k,v in cfg['plugins'].items() if isinstance(v,dict)]; a=cfg['plugins']['asr']; a.update(asr_model='sensevoice-small', model_dir='/opt/asr-models/sensevoice', device='cpu', num_threads=4, language='auto', emit_audio_tags=True, emit_emotion=False, warmup=False, save_vad_segments=False); a['vad'].update(silence_ms=700, pre_roll_ms=250); a['kws']['trigger_mode']='vad'; yaml.safe_dump(cfg, open(p,'w'), allow_unicode=True, sort_keys=False)"; \
+    fi
 
 
 # The existing Chinese recipe needs the prefix-enabled runtime for each ABI.

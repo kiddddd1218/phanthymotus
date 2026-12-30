@@ -913,6 +913,10 @@ class SherpaOnnxSenseVoiceAdapter(ASRAdapter):
         alignment = {'tokens': list(getattr(result, 'tokens', ()) or ()),
                      'timestamps': list(getattr(result, 'timestamps', ()) or ()),
                      'duration_s': n / SAMPLE_RATE}
+        raw_lang = _strip_tag(getattr(result, "lang", "") or "").lower()
+        raw_event = (getattr(result, "event", "") or "").lower()
+        if raw_lang == "nospeech" or "nospeech" in raw_event:
+            return "", {}, alignment
         return result.text.strip(), tags, alignment
 
 
@@ -1062,8 +1066,8 @@ ASR_MODELS = {
         "label": "SenseVoice Small (zh+en+ja+ko+yue)",
         "adapter": SherpaOnnxSenseVoiceAdapter,
         "devices": {
-            "cpu": {"download": "asr_sensevoice", "dtype": "int8",
-                    "dir": "/models/sherpa-onnx/sensevoice"},
+            "cpu": {"dtype": "int8", "image_owned": True,
+                    "dir": "/opt/asr-models/sensevoice"},
             # fp16: 344 ms vs 416 ms for fp32 on CUDA, and half the size.
             #
             # KNOWN DEFECT, not fixed here: fp16 under the CUDA provider returns an
