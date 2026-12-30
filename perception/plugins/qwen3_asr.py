@@ -31,13 +31,22 @@ log = logging.getLogger(__name__)
 
 DEFAULT_WORKER = "/opt/qwen3-asr/bin/qwen3_asr_worker"
 DEFAULT_NUMERIC_MANIFEST = "/opt/asr-models/icefall/manifest.json"
-LANGUAGES = ("zh", "en", "ja", "th", "ru", "fr", "de", "es")
+LANGUAGES = (
+    "zh", "en", "yue", "ja", "th", "ru", "fr", "de", "es",
+    "ar", "pt", "id", "it", "ko", "vi", "tr", "hi", "ms",
+    "nl", "sv", "da", "fi", "pl", "cs", "fil", "fa", "el",
+    "ro", "hu", "mk",
+)
 LANG_NAME_TO_CODE = {
-    "chinese": "zh", "english": "en", "japanese": "ja", "thai": "th",
-    "russian": "ru", "french": "fr", "german": "de", "spanish": "es", "none": "none",
-    "cantonese": "yue", "yue": "yue",
-    "zh": "zh", "en": "en", "ja": "ja", "th": "th",
-    "ru": "ru", "fr": "fr", "de": "de", "es": "es",
+    "chinese": "zh", "mandarin": "zh", "english": "en", "cantonese": "yue",
+    "japanese": "ja", "thai": "th", "russian": "ru", "french": "fr",
+    "german": "de", "spanish": "es", "arabic": "ar", "portuguese": "pt",
+    "indonesian": "id", "italian": "it", "korean": "ko", "vietnamese": "vi",
+    "turkish": "tr", "hindi": "hi", "malay": "ms", "dutch": "nl",
+    "swedish": "sv", "danish": "da", "finnish": "fi", "polish": "pl",
+    "czech": "cs", "filipino": "fil", "persian": "fa", "greek": "el",
+    "romanian": "ro", "hungarian": "hu", "macedonian": "mk", "none": "none",
+    **{code: code for code in LANGUAGES},
 }
 CALL_TIMEOUT_S = 130.0
 LOAD_TIMEOUT_S = 60.0

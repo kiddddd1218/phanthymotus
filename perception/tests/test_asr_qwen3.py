@@ -202,4 +202,37 @@ def test_qwen3_defaults_lid8_zero_and_handles_cantonese(tmp_path, monkeypatch):
         adapter.close()
     assert json.loads(env_log.read_text()) == {"QWEN3_FAST_LID": "1", "QWEN3_LID8": "0"}
     assert text == "唔該晒"
-    assert tags == {}
+    assert tags == {"lang": "yue"}
+    assert adapter.last_language == "yue"
+
+
+def test_qwen3_emits_zh_en_yue_lang_tags(tmp_path, monkeypatch):
+    worker = tmp_path / "worker"
+    log_path = tmp_path / "reqs.jsonl"
+    cases = [
+        ("auto", {"text": "你好", "lang": "zh", "truncated": False, "error": ""}, "zh"),
+        ("auto", {"text": "hello", "lang": "en", "truncated": False, "error": ""}, "en"),
+        ("auto", {"text": "唔該", "lang": "yue", "truncated": False, "error": ""}, "yue"),
+        ("auto", {"text": "谢谢", "lang": "Chinese", "truncated": False, "error": ""}, "zh"),
+        ("auto", {"text": "thanks", "lang": "English", "truncated": False, "error": ""}, "en"),
+        ("auto", {"text": "多謝", "lang": "Cantonese", "truncated": False, "error": ""}, "yue"),
+        ("yue", {"text": "早晨", "lang": "", "truncated": False, "error": ""}, "yue"),
+    ]
+    _scripted_worker(worker, log_path, [rep for _, rep, _ in cases])
+    (tmp_path / "model.gguf").write_bytes(b"GGUF")
+    monkeypatch.setenv("QWEN3_ASR_WORKER", str(worker))
+    adapter = Qwen3ASRAdapter(str(tmp_path), "gpu", 2)
+    try:
+        for i, (req_lang, rep, expected) in enumerate(cases):
+            if i % 2 == 0:
+                text, tags = adapter.transcribe_rich(_wav_bytes(amplitude=5000), req_lang)
+            else:
+                text, tags, align = adapter.transcribe_aligned(_wav_bytes(amplitude=5000), req_lang)
+                assert align is None
+            assert text == rep["text"]
+            assert tags == {"lang": expected}
+            assert adapter.last_language == expected
+    finally:
+        adapter.close()
+    reqs = [json.loads(ln) for ln in log_path.read_text().strip().splitlines()]
+    assert reqs[-1].get("language") == "yue"
