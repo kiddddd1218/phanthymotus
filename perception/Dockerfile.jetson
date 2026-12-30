@@ -763,11 +763,11 @@ RUN if [ "${QWEN3_ASR}" = "1" ]; then \
 ENV LD_LIBRARY_PATH="/opt/qwen3-asr/lib:${LD_LIBRARY_PATH}"
 ENV CUDA_MODULE_LOADING=LAZY
 
-# SenseVoice-Small WiSE-FT a=0.35 INT8 ONNX (238.2 MB <300MB, zh/en/yue + lang tags, JP5+JP6 CPU)
+# V17 SenseVoice-Small v2+domain WiSE-FT a=0.50 INT8 ONNX (238.2 MB <300MB, zh/en/yue + S2-Pro domain, JP5+JP6 CPU)
 ARG SENSEVOICE_V16=1
 ARG SENSEVOICE_RELEASE_BASE=http://172.28.4.81:34567/wangxinghong/asr/releases
-ARG SENSEVOICE_RELEASE_REVISION=v16-sensevoice-wise35-int8-20261230-r1
-ARG SENSEVOICE_MANIFEST_SHA256=e857f5ff476d7ece9efa190bf7a54ae106501342caec059e62ce210fbe67b0fe
+ARG SENSEVOICE_RELEASE_REVISION=v17-sensevoice-v2dom-20261231-r1
+ARG SENSEVOICE_MANIFEST_SHA256=2afe1a085d2db8df5b79b7c4c26320bf4556b4abf39f77d1da29c1e04c551cf4
 COPY perception/utils/install_sensevoice_v16.py /tmp/install_sensevoice_v16.py
 RUN if [ "${SENSEVOICE_V16}" = "1" ]; then \
       python3 /tmp/install_sensevoice_v16.py \
